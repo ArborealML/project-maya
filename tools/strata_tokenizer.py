@@ -132,13 +132,17 @@ class _IsolatedSplits:
     def __init__(self, patterns):
         self.stages = [regex.compile(p) for p in patterns]
 
-    def findall(self, text: str) -> list[str]:
+    def findall(self, text: str, charge=None) -> list[str]:
         pieces = [text]
         for pat in self.stages:
             out = []
             for piece in pieces:
+                if charge is not None:
+                    charge(len(piece) + 1)
                 pos = 0
                 for m in pat.finditer(piece):
+                    if charge is not None:
+                        charge()
                     if m.start() > pos:
                         out.append(piece[pos:m.start()])
                     if m.end() > m.start():
@@ -283,7 +287,9 @@ class Tokenizer:
         checkpoint = getattr(self, "_encode_checkpoint", None)
         while len(parts) > 1:
             if checkpoint is not None:
-                checkpoint()
+                # The scan is linear in the remaining symbols on every merge,
+                # even if the original input is one pre-tokenizer piece.
+                checkpoint(len(parts))
             best, best_rank = None, None
             for i in range(len(parts) - 1):
                 r = self.ranks.get((parts[i], parts[i + 1]))
@@ -313,9 +319,15 @@ class Tokenizer:
             import unicodedata
             text = unicodedata.normalize("NFC", text)
         checkpoint = getattr(self, "_encode_checkpoint", None)
-        for index, piece in enumerate(self._re.findall(text)):
-            if checkpoint is not None and index % 256 == 0:
-                checkpoint()
+        if checkpoint is None:
+            pieces = self._re.findall(text)
+        elif isinstance(self._re, _IsolatedSplits):
+            pieces = self._re.findall(text, checkpoint)
+        else:
+            pieces = (match.group() for match in self._re.finditer(text))
+        for piece in pieces:
+            if checkpoint is not None:
+                checkpoint(len(piece) + 1)
             hit = memo.get(piece)
             if hit is not None:
                 out.extend(hit)
@@ -345,6 +357,9 @@ class Tokenizer:
         """_encode_plain, remembering long segments (the text between two special tokens: a message, a tool result):
         BPE never merges across a special token, so a re-sent conversation's earlier messages encode to the same ids
         and come from here (LRU, up to ~1M tokens)."""
+        checkpoint = getattr(self, "_encode_checkpoint", None)
+        if checkpoint is not None:
+            checkpoint(len(text))
         if len(text) < 2048:
             return self._encode_plain(text)
         cache = self.__dict__.get("_seg_cache")

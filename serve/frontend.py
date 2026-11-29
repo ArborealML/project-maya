@@ -127,6 +127,12 @@ class ChatTemplate:
             # Pinned, reviewed upstream encoder: keep its roles, tool ordering,
             # namespace semantics, tasks and thinking policy in one implementation.
             from serve.ds41_encoding import encode_messages
+            work = kwargs.pop("_fit_work", None)
+            if work is not None:
+                work.measure(messages, tools)
+                # The encoder searches backward for the last user on every
+                # message. Bound that pass before it enters the reference code.
+                work.charge((len(messages) + 1) ** 2)
             history = copy.deepcopy(messages)
             schemas = [t if "function" in t else {"type": "function", "function": t}
                        for t in tools or []]

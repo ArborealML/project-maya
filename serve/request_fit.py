@@ -8,6 +8,7 @@ import hmac
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 
 from serve import loop_guard
@@ -18,6 +19,8 @@ HEADER = "X-Maya-Request-Fit"
 MAX_CONTEXT = (1 << 31) - 1
 MAX_BODY_BYTES = 32 << 20
 MAX_PREPARATIONS = 2
+MAX_UPLOAD_SECONDS = 30
+MAX_PREPARATION_WORK = 80 << 20
 MAX_JSON_DEPTH = 64
 MAX_JSON_FIELDS = 131_072
 JSON_STRUCTURE = re.compile(rb'\\[\s\S]|["{}\[\],:]')
@@ -37,6 +40,85 @@ class FitError(ValueError):
     def __init__(self, code, message, status=400):
         super().__init__(message)
         self.code, self.status = code, status
+
+
+class Upload:
+    """Bound every socket read by the time remaining for the whole body."""
+    def __init__(self, connection, reader):
+        self.connection, self.reader = connection, reader
+        self.previous_timeout = connection.gettimeout()
+        self.until = time.monotonic() + MAX_UPLOAD_SECONDS
+
+    def _before_read(self):
+        left = self.until - time.monotonic()
+        if left <= 0:
+            raise TimeoutError()
+        self.connection.settimeout(left if self.previous_timeout is None else min(left, self.previous_timeout))
+
+    def read(self, size):
+        data = bytearray()
+        while len(data) < size:
+            self._before_read()
+            part = self.reader.read1(min(64 << 10, size - len(data)))
+            if not part:
+                break
+            data.extend(part)
+        self._before_read()
+        return bytes(data)
+
+    def readline(self, size):
+        data = bytearray()
+        while len(data) < size:
+            self._before_read()
+            buffered = self.reader.peek(1)[:size - len(data)]
+            if not buffered:
+                break
+            end = buffered.find(b"\n")
+            data.extend(self.reader.read(len(buffered) if end < 0 else end + 1))
+            if end >= 0:
+                break
+        self._before_read()
+        return bytes(data)
+
+    def close(self):
+        self.connection.settimeout(self.previous_timeout)
+
+
+class PreparationWork:
+    def __init__(self, cancel):
+        self.cancel = cancel
+        self.remaining = MAX_PREPARATION_WORK
+
+    def charge(self, amount=1):
+        if self.cancel is not None and self.cancel.is_set():
+            raise FitError("request_fit_cancelled", "The fit request was cancelled.", 409)
+        self.remaining -= amount
+        if self.remaining < 0:
+            raise FitError("request_fit_work_limit", "The request exceeds the fit preparation work limit.")
+
+    def measure(self, *values):
+        pending = list(values)
+        while pending:
+            value = pending.pop()
+            if isinstance(value, dict):
+                self.charge(len(value) + 1)
+                pending.extend(value.keys())
+                pending.extend(value.values())
+            elif isinstance(value, list):
+                self.charge(len(value) + 1)
+                pending.extend(value)
+            else:
+                self.charge(len(value) + 1 if isinstance(value, str) else 1)
+
+    def history(self, messages, *roles):
+        self.charge(len(messages))
+        for message in messages:
+            if roles and message.get("role") not in roles:
+                continue
+            self.measure(message)
+            calls = len(message.get("tool_calls") or ())
+            # The guard removes matched pending calls from the head of a list.
+            self.charge(calls * calls)
 
 
 def _unique_object(items):
@@ -270,28 +352,26 @@ def hidden_bound(tok, kwargs, output, think_end, think_restarts):
 
 
 def prepare(svc, raw, slack, think_restarts, *, cancel=None):
-    def checkpoint():
-        if cancel is not None and cancel.is_set():
-            raise FitError("request_fit_cancelled", "The fit request was cancelled.", 409)
-
+    work = PreparationWork(cancel)
+    work.charge(len(raw))
     req, output = read_request(raw)
-    checkpoint()
     settings = FitSettings.read(svc)
     if req.get("model") != settings.model:
         raise FitError("invalid_request_fit", "Request fit requires the resident model's canonical identifier.")
     req = svc.with_shared(req, "openai", settings.shared)
+    work.measure(req)
     svc.check_request(req)
     messages, tools, kwargs = openai_to_messages(req, deepseek=True, pure_tools=True)
     guard = req.get("loop_guard", settings.loop_guard)
     notes = []
     tokenizer = settings.tokenizer
     if hasattr(tokenizer, "with_private_caches"):
-        tokenizer = tokenizer.with_private_caches(checkpoint)
+        tokenizer = tokenizer.with_private_caches(work.charge)
     ids, _, render_kwargs, guard_keys = svc._prepare_chat_prompt(messages, tools, kwargs, guard,
-        settings=settings, notes=notes, tokenizer=tokenizer)
+        settings=settings, notes=notes, tokenizer=tokenizer, work=work)
     thinking = svc._chat_thinking(tools, render_kwargs, kwargs, settings.think_end, tokenizer=tokenizer)
     growth = hidden_bound(tokenizer, kwargs, output, settings.think_end, think_restarts)
-    checkpoint()
+    work.charge(len(ids) + len(raw))
     if len(ids) + output + growth + slack > MAX_CONTEXT:
         raise FitError("request_fit_bound_exceeded", "The conservative continuation bound exceeds the supported context range.")
     settings.check(svc)

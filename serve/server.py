@@ -1111,7 +1111,7 @@ class StrataEngine:
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None):
-        self._fit_worker = None
+        self._withdraw_fit_worker()
         self.spawn = (exe, list(args), cwd, log, env)   # to start it again after it died (issue #27)
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
@@ -1124,9 +1124,12 @@ class StrataEngine:
                              daemon=True).start()
         if Path(str(exe)).stem.lower() == "maya-hy4":   # (the Models page: the cards' VRAM in use without the engine's own)
             models.hy4_note_before_start()
-        self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env)
-        track_spawned(self.proc)
+        proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env)
+        with self._fit_state_gate():
+            self.proc = proc
+            self.ended, self.end_reason = False, ""
+        track_spawned(proc)
         self.max_context = 0
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_pause = False           # ... and PAUSE: a STOP that keeps the state with what was written (fair slices)
@@ -1192,7 +1195,16 @@ class StrataEngine:
             self._publish_fit_worker()
 
     def _publish_fit_worker(self):
-        self._fit_worker = request_fit.NativeWorker(uuid.uuid4().hex, self.proc, self.lines)
+        with self._fit_state_gate():
+            self._fit_worker = request_fit.NativeWorker(uuid.uuid4().hex, self.proc, self.lines)
+
+    def _fit_state_gate(self):
+        gate = self.__dict__.get("_fit_state_lock")
+        return self.__dict__.setdefault("_fit_state_lock", threading.Lock()) if gate is None else gate
+
+    def _withdraw_fit_worker(self):
+        with self._fit_state_gate():
+            self._fit_worker = None
 
     def fit_worker(self):
         worker = getattr(self, "_fit_worker", None)
@@ -1201,7 +1213,13 @@ class StrataEngine:
         return worker
 
     def _fit_worker_is_current(self, worker):
-        return self._fit_worker is worker and self.proc is worker.process and self.alive()
+        return self._fit_worker is worker and self.proc is worker.process and not getattr(self, "ended", False) \
+            and worker.process.poll() is None
+
+    def _fit_output(self, worker, parse, line):
+        with self._fit_state_gate():
+            if self._fit_worker is worker and self.proc is worker.process:
+                parse(line)
 
     def _fit_gen_pipe(self, worker, cancel):
         # Select the child only after serializing GEN. Subsequent retirement may
@@ -1274,19 +1292,22 @@ class StrataEngine:
             if line.startswith("END "):
                 print("[maya] " + line[4:].strip(), flush=True)
                 m = END_REASON.search(line)             # (its reason goes into the request's error: EngineFault)
-                self.end_reason = m.group(1).strip() if m else ""
-                self.ended = True
+                with self._fit_state_gate():
+                    if proc is self.proc:
+                        self.end_reason = m.group(1).strip() if m else ""
+                        self.ended = True
                 continue
             if self.multi and self._route(line):
                 continue
             lines.put(line)
-        if proc is not self.proc:                       # an engine already replaced: the running one is not ended
-            return
-        self.ended = True                               # its output closed: it is gone, even before the OS says so
-        lines.put(None)
-        with self._routes_lock:
-            for q in self._routes.values():
-                q.put(None)
+        with self._fit_state_gate():
+            if proc is not self.proc:
+                return
+            self.ended = True                           # stdout closed, even before OS exit
+            lines.put(None)
+            with self._routes_lock:
+                for q in self._routes.values():
+                    q.put(None)
 
     def _vram_line(self, line: str) -> None:
         """A VRAM line after the start (maya-ds4: its vision tower's room taken for a request's pictures, then given
@@ -1356,27 +1377,29 @@ class StrataEngine:
     def alive(self) -> bool:
         return not getattr(self, "ended", False) and self.proc.poll() is None
 
-    def _activity(self):
+    def _activity(self, *, fit_worker=None):
         """(CPU seconds, disk bytes read + written) the engine process has used so far; None without psutil."""
         try:
             import psutil
-            p = psutil.Process(self.proc.pid)
+            proc = self.proc if fit_worker is None else fit_worker.process
+            p = psutil.Process(proc.pid)
             t, io = p.cpu_times(), p.io_counters()
             return t.user + t.system, io.read_bytes + io.write_bytes
         except Exception:  # noqa: BLE001 - no psutil or no access: nothing to decide on
             return None
 
-    def _stall_check(self, heard: float, state: dict) -> str | None:
+    def _stall_check(self, heard: float, state: dict, *, fit_worker=None) -> str | None:
         """Called while the engine is silent (since `heard`, monotonic): a baseline soon after its last line, and at
         ENGINE_STALL_S of silence the comparison - no CPU, disk or GPU work in all that time: why it is ended."""
         t = time.monotonic()
         age = t - heard
+        activity = self._activity if fit_worker is None else lambda: self._activity(fit_worker=fit_worker)
         if "base" not in state:
-            state["base"], state["t"], state["next"] = self._activity(), t, ENGINE_STALL_S
+            state["base"], state["t"], state["next"] = activity(), t, ENGINE_STALL_S
             return None
         if state["base"] is None or age < state["next"]:
             return None
-        now = self._activity()
+        now = activity()
         try:
             gpu = bool(self.gpu_busy()) if self.gpu_busy is not None else False
         except Exception:  # noqa: BLE001 - a telemetry hiccup must not decide anything
@@ -1390,25 +1413,27 @@ class StrataEngine:
     def _end(self, why: str, *, fit_worker=None):
         """End a stuck engine now; the next request starts it again (Service.run)."""
         print(f"[maya] {why}", flush=True)
-        proc = self.proc if fit_worker is None else fit_worker.process
-        if proc is self.proc:
-            self._fit_worker = None
-            self.ended = True
+        with self._fit_state_gate():
+            proc = self.proc if fit_worker is None else fit_worker.process
+            if fit_worker is None or self._fit_worker is fit_worker and proc is self.proc:
+                self._fit_worker = None
+                self.ended = True
         try:
             proc.kill()
             proc.wait(timeout=20)
         except (OSError, subprocess.TimeoutExpired):
             pass
 
-    def exit_code(self):
+    def exit_code(self, *, fit_worker=None):
+        proc = self.proc if fit_worker is None else fit_worker.process
         try:
-            return self.proc.wait(timeout=5)
+            return proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             return None
 
     def restart(self):
         """Start the engine again (the same command) after it died; the new process has its own line queue."""
-        self._fit_worker = None
+        self._withdraw_fit_worker()
         try:
             self.proc.kill()
             self.proc.wait(timeout=20)
@@ -1427,7 +1452,6 @@ class StrataEngine:
         # trigger, the silent wait the bug).
         rids, routes, routes_lock = self._rids, self._routes, self._routes_lock
         ctx = self.max_context
-        self.ended, self.end_reason = False, ""
         self._fit_restarting = True
         try:
             self.__init__(*self.spawn)
@@ -1672,6 +1696,18 @@ class StrataEngine:
                 yield from self._generate_multi(ids, max_new, sampling, cancel, embeddings, fit_worker=fit_worker)
             return
         ends0 = self._asked_end()                         # (_ended_itself: what the server asked of the engine)
+        def exit_code():
+            return self.exit_code() if fit_worker is None else self.exit_code(fit_worker=fit_worker)
+
+        def stall_reason(heard, stall):
+            return self._stall_check(heard, stall) if fit_worker is None else self._stall_check(heard, stall, fit_worker=fit_worker)
+
+        def parse(parser, line):
+            if fit_worker is None:
+                parser(line)
+            else:
+                self._fit_output(fit_worker, parser, line)
+
         self.__dict__.setdefault("_paused", set()).discard(None)
         self.progress = None
         self.prefill_tok_s_mean = None
@@ -1691,7 +1727,7 @@ class StrataEngine:
             pipe.flush()
             turn_mark("gen_flushed")
         except OSError:                                  # the pipe is gone: the engine died (not the client)
-            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+            raise EngineDied(f"the engine stopped unexpectedly (exit code {exit_code()})") from None
         done = False
         lines = self.lines if fit_worker is None else fit_worker.lines
         heard, stall = time.monotonic(), {}               # the last line's time; the stall watchdog's samples
@@ -1712,7 +1748,7 @@ class StrataEngine:
                         done = True
                         raise request_fit.FitError("request_fit_unavailable", "The fitted native worker has been retired.", 409)
                     if ENGINE_STALL_S > 0:
-                        why = self._stall_check(heard, stall)
+                        why = stall_reason(heard, stall)
                         if why:
                             done = True                   # no STOP and no drain: nothing is listening
                             if fit_worker is None:
@@ -1724,7 +1760,7 @@ class StrataEngine:
                     continue
                 if line is None:
                     done = True
-                    raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+                    raise EngineDied(f"the engine stopped unexpectedly (exit code {exit_code()})")
                 heard = time.monotonic()
                 stall.clear()
                 if lp_wait is not None and not line.startswith("LP "):
@@ -1759,20 +1795,21 @@ class StrataEngine:
                         return                            # would send no keep-alives at all)
                     yield None
                 elif line.startswith("STAT "):
-                    self._parse_stat(line)
+                    parse(self._parse_stat, line)
                 elif line.startswith("NOTE "):                # what happens to the kept conversations
                     print("[maya] " + line[5:].strip(), flush=True)
                 elif line.startswith("DONE"):
-                    self._parse_done(line)
+                    parse(self._parse_done, line)
                     done = True
-                    self._ended_itself(cancel, ends0)
+                    if fit_worker is None or self._fit_worker_is_current(fit_worker):
+                        self._ended_itself(cancel, ends0)
                     return
                 elif line.startswith("ERR"):
                     done = True
                     if fit_worker is None:
                         self._done_after_err()
                     else:
-                        self._done_after_err(lines)
+                        self._done_after_err(lines, fit_worker=fit_worker)
                     raise ValueError(line[4:].strip())
         finally:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
@@ -1803,24 +1840,32 @@ class StrataEngine:
                               "(MAYA_DRAIN_S) - it is still working on it (a long prompt is stopped between its "
                               "chunks); waiting for it", flush=True)
                     if quiet:
-                        why = self._stall_check(heard, stall) if ENGINE_STALL_S > 0 else None
+                        if fit_worker is not None and fit_worker.process.poll() is not None:
+                            break
+                        why = stall_reason(heard, stall) if ENGINE_STALL_S > 0 else None
                         if why:
-                            self._end(why)
+                            if fit_worker is None:
+                                self._end(why)
+                            else:
+                                self._end(why, fit_worker=fit_worker)
                             break
                         continue
                     heard = time.monotonic()
                     stall.clear()
                     if line is None:
-                        self.lines.put(None)                # (the engine is gone: the next reader hears it too)
+                        (self.lines if fit_worker is None else lines).put(None)
                         break
                     if line.startswith("STAT "):
-                        self._parse_stat(line)   # the final snapshot can follow EOS or the consumer's last token
+                        parse(self._parse_stat, line)   # the final snapshot can follow EOS or the consumer's last token
                         continue
                     if line.startswith("ERR"):
-                        self._done_after_err()
+                        if fit_worker is None:
+                            self._done_after_err()
+                        else:
+                            self._done_after_err(lines, fit_worker=fit_worker)
                         break
                     if line.startswith("DONE"):
-                        self._parse_done(line)
+                        parse(self._parse_done, line)
                         if said:
                             print(f"[maya] the stopped request ended after {heard - t0:.0f} s", flush=True)
                         break
@@ -1829,13 +1874,15 @@ class StrataEngine:
     # after (in the same flush), the GLM engine none for most errors - so a short wait, not DRAIN_S.
     ERR_DONE_S = 0.5
 
-    def _done_after_err(self, lines=None):
+    def _done_after_err(self, lines=None, *, fit_worker=None):
         """After an ERR (single stream): take the DONE the engine may print after it, so the next request does not read
         that stale DONE as its own end (it returned an empty answer).  STAT / NOTE lines meanwhile are handled; the
         wait ends at another line, at the engine's end or after ERR_DONE_S."""
         lines = self.lines if lines is None else lines
         end = time.monotonic() + self.ERR_DONE_S
         while True:
+            if fit_worker is not None and time.monotonic() >= end:
+                return
             try:
                 line = lines.get(timeout=max(0.01, end - time.monotonic()))
             except queue.Empty:
@@ -1846,7 +1893,10 @@ class StrataEngine:
             if line.startswith("DONE"):
                 return
             if line.startswith("STAT "):
-                self._parse_stat(line)
+                if fit_worker is None:
+                    self._parse_stat(line)
+                else:
+                    self._fit_output(fit_worker, self._parse_stat, line)
             elif line.startswith("NOTE "):
                 print("[maya] " + line[5:].strip(), flush=True)
             else:
@@ -2058,7 +2108,7 @@ class StrataEngine:
     def close(self):
         """QUIT, then wait for the engine to end: with kept conversations (MAYA_GLM_SLOT_KEEP) it first writes the
         one it holds, so it gets MAYA_ENGINE_QUIT_S seconds (50; llama-swap's unloadTimeout should exceed it)."""
-        self._fit_worker = None
+        self._withdraw_fit_worker()
         wait = float(os.environ.get("MAYA_ENGINE_QUIT_S", "50") or 50)
         self._ask_end()
         try:
@@ -4191,7 +4241,7 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
-    def _prepare_chat_prompt(self, messages, tools, kwargs, guard, *, settings=None, notes=None, tokenizer=None):
+    def _prepare_chat_prompt(self, messages, tools, kwargs, guard, *, settings=None, notes=None, tokenizer=None, work=None):
         """Render the initial prompt, including forced tools and the history guard. A tool_choice that requires a call ("_force_tool": "" any, else the tool's name)
         starts the answer with the call's opening, thinking off; that text goes back in kwargs["_prefill"] for run().
         With the loop guard (`guard`, else the server's) a tool call the model keeps making with the same result gets
@@ -4200,14 +4250,25 @@ class Service:
         may not end the turn short (kwargs["_blocked"]["_keep"], _keep_suffix)."""
         on = self.loop_guard if guard is None else guard
         cache_gists = settings is None
+        if work is not None and on:
+            work.history(messages)
         blocked = loop_guard.tool_blocked(messages, cache_gists=cache_gists) if on else {}
+        if work is not None and on and not blocked:
+            work.history(messages, "assistant", "tool")
         looping = bool(blocked) or bool(on and loop_guard.echoes(messages, cache_gists=cache_gists))
         asked = messages                            # (the request's own, before the prompt leaves anything out)
         if on:
+            if work is not None and messages and messages[-1].get("role") == "tool":
+                work.history(messages)
             noted = self._tool_repeat(messages, notes, cache_gists=cache_gists)
-            if blocked and len(noted) == len(messages) and messages and messages[-1].get("role") == "user" \
-                    and loop_guard.go_on(messages[-1]):     # "continue": which calls stay blocked, said at once
-                noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
+            if blocked and len(noted) == len(messages) and messages and messages[-1].get("role") == "user":
+                if work is not None:
+                    work.measure(messages[-1])
+                if loop_guard.go_on(messages[-1]):     # "continue": which calls stay blocked, said at once
+                    noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
+            if work is not None:
+                work.history(messages, "assistant", "tool")
+                work.history(messages, "assistant", "tool")
             messages = self._collapse(messages, notes, limit=settings.collapse_limit if settings else None,
                                       cache_gists=cache_gists) + noted[len(messages):]
         given, force = kwargs, kwargs.get("_force_tool")
@@ -4218,6 +4279,7 @@ class Service:
         default_effort = self.default_effort if settings is None else settings.default_effort
         if settings is not None:
             kwargs["_fit_keep_thinking"] = settings.keep_thinking
+            kwargs["_fit_work"] = work
         if default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
             kwargs = {**kwargs, **(deepseek_effort_kwargs(default_effort) if getattr(self.template, "deepseek", False)
                                   else effort_kwargs(default_effort))}   # the run config's thinking level
@@ -4259,12 +4321,16 @@ class Service:
         if looping and tools and force is None and not loop_guard.answers_user(asked):   # (an answer to the user ends)
             keep = self._keep_suffix(tools, kwargs, tokenizer=tokenizer)
             if keep is not None:                     # (+ what the model said before: stops_short's `seen`)
+                if work is not None:
+                    work.history(asked, "assistant")
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
         if getattr(self.template, "hy4", False) and getattr(self, "vision", None) is None:
             messages = hy4_tool_pictures_noted(messages)   # (a tool result's picture: a text note, not a 400)
         if settings is None:
             ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: model's own ids)
         else:
+            if work is not None:
+                work.measure(messages, tools)
             ids = self.render_ids(messages, tools, kwargs, prefill, pure=True, tokenizer=tokenizer)
         return ids, messages, kwargs, frozenset(blocked)
 
@@ -4744,6 +4810,8 @@ class Service:
             call_end = "</tool_calls%s>" % self.template.hy4_tag
         out = {}
         for key, rep in blocked.items():
+            if work := kwargs.get("_fit_work"):
+                work.charge(len(key[1]))
             call = {"id": "call_loop_guard", "type": "function",
                     "function": {"name": key[0], "arguments": json.loads(key[1])}}
             head = [{"role": "user", "content": "."}, {"role": "assistant", "content": "", "tool_calls": [call]}]
@@ -4753,6 +4821,8 @@ class Service:
                 p = self.template.render(head, tools=tools, **{**kwargs, "add_generation_prompt": False})
                 f = self.template.render(head + tail, tools=tools, **kwargs)
             except Exception as e:                  # (a template that wants more than this: notes only)
+                if isinstance(e, request_fit.FitError) and kwargs.get("_fit_work") is not None:
+                    raise
                 if not pure:
                     print(f"[maya] loop guard: cannot block `{rep.name}` with this template ({e})", flush=True)
                 return None
@@ -4775,7 +4845,9 @@ class Service:
         try:
             p = self.template.render(head, tools=tools, **{**kwargs, "add_generation_prompt": False})
             f = self.template.render(head + [{"role": "user", "content": note}], tools=tools, **kwargs)
-        except Exception:
+        except Exception as e:
+            if isinstance(e, request_fit.FitError) and kwargs.get("_fit_work") is not None:
+                raise
             return None
         if kwargs.get("enable_thinking") is False and f.endswith("<think>"):
             f += "</think>"
@@ -6356,10 +6428,12 @@ def make_handler(svc: Service):
             digest = hashlib.sha256((self._response_owner() + "\0" + value).encode("ascii")).hexdigest()
             return digest, next(thread_order)
 
-        def _body(self, *, fit_limit=False) -> bytes:
+        def _body(self, *, upload=None) -> bytes:
             """The request body: Content-Length checked first (a bad one is a 400, one over body_limit() a 413 before
             anything is read), or a Transfer-Encoding: chunked one from a relay that does not buffer it."""
             limit = body_limit()
+            fit_limit = upload is not None
+            source = self.rfile if upload is None else upload
             if fit_limit:
                 limit = min(limit, request_fit.MAX_BODY_BYTES)
 
@@ -6367,7 +6441,7 @@ def make_handler(svc: Service):
             if te.split(",")[-1].strip().lower() == "chunked":
                 parts, total = (bytearray() if fit_limit else []), 0
                 while True:
-                    line = self.rfile.readline(1025)
+                    line = source.readline(1025)
                     try:
                         size = int(line.split(b";", 1)[0].strip(), 16)
                     except ValueError:
@@ -6376,14 +6450,20 @@ def make_handler(svc: Service):
                         raise BadBody(400, "malformed chunked request body")
                     if size == 0:
                         for _ in range(64):                  # the trailers, up to the blank line
-                            if self.rfile.readline(8193).strip() == b"":
+                            trailer = source.readline(8193)
+                            if fit_limit and not trailer.endswith(b"\r\n"):
+                                raise BadBody(400, "malformed chunked request trailers")
+                            if trailer.strip() == b"":
                                 break
+                        else:
+                            if fit_limit:
+                                raise BadBody(400, "too many chunked request trailers")
                         return bytes(parts) if fit_limit else b"".join(parts)
                     total += size
                     if total > limit:
                         raise self._body_too_large(limit, fit_limit)
-                    piece = self.rfile.read(size)
-                    if len(piece) != size or self.rfile.read(2) != b"\r\n":
+                    piece = source.read(size)
+                    if len(piece) != size or source.read(2) != b"\r\n":
                         raise BadBody(400, "malformed chunked request body")
                     if fit_limit:
                         parts.extend(piece)
@@ -6397,7 +6477,7 @@ def make_handler(svc: Service):
                 raise BadBody(400, "invalid Content-Length")
             if length > limit:
                 raise self._body_too_large(limit, fit_limit)
-            data = self.rfile.read(length)
+            data = source.read(length)
             if fit_limit and len(data) != length:
                 raise BadBody(400, "incomplete request body")
             return data
@@ -7316,13 +7396,17 @@ def make_handler(svc: Service):
                 cancel.set()
 
         def _fit_body(self):
+            upload = request_fit.Upload(self.connection, self.rfile)
             try:
-                return self._body(fit_limit=True)
+                return self._body(upload=upload)
             except BadBody as e:
                 code = "request_fit_body_limit" if e.status == 413 else "invalid_request_fit"
                 raise request_fit.FitError(code, str(e), e.status) from None
             except TimeoutError:
+                self.close_connection = True
                 raise request_fit.FitError("request_fit_upload_timeout", "The fit request upload timed out.", 408) from None
+            finally:
+                upload.close()
 
         def _props(self):
             model = parse_qs(urlsplit(self.path).query).get("model", [svc.model])[0]

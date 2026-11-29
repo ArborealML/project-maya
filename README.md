@@ -313,6 +313,9 @@ slowest while the caches fill with what you use.
   `request_does_not_fit`. A refusal after streaming begins carries its error code and ends the stream.
 
   Both fit phases allow up to 32 MiB of UTF-8 JSON, subject to the server's lower configured body limit.
+  A fit upload has 30 seconds for its whole body. Preparation has a separate work limit that accounts
+  for history rendering and BPE merges. Very long unbroken text or unusually complex histories can
+  exceed that limit and return `request_fit_work_limit`. The ordinary completion path keeps its existing limits.
   They enforce a depth of 64 and a budget of 131,072 JSON delimiters, including serialized tool arguments.
   Two uploads or preparations can run at once. Further fit work returns `request_fit_busy` before reading
   a body. The authenticated generation keeps all native conversation places available and selects the same

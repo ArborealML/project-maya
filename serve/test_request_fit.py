@@ -8,6 +8,7 @@ import hashlib
 import http.client
 import json
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -286,7 +287,7 @@ class RequestFitTests(unittest.TestCase):
             self.assertEqual(before, (tok._piece_memo, list(tok._seg_cache.items()), tok._seg_tokens))
         # The cloned view must use the same vocab and split/merge implementation.
         text = "cached first segment " * 150 + "</think> changed literal"
-        self.assertEqual(tok.encode(text, parse_special=True), tok.with_private_caches(lambda: None).encode(text, parse_special=True))
+        self.assertEqual(tok.encode(text, parse_special=True), tok.with_private_caches(lambda *_: None).encode(text, parse_special=True))
         self.assertFalse(self.engine.calls)
 
     def raw_post(self, path, fields, body=b""):
@@ -333,6 +334,90 @@ class RequestFitTests(unittest.TestCase):
         raw = self.request(agent(user='turn with "quoted [braces { and commas,]}"\\ ' * 24000))
         plan = self.plan(raw)
         self.assertGreater(plan["input_tokens"], 900_000)
+        self.assertFalse(self.engine.calls)
+
+    def test_fit_work_bounds_pair_scans_within_one_real_bpe_piece(self):
+        tok = make_tokenizer("deepseek3", [DS_EOS], ["<think>", "</think>"])
+        tok.ranks[("a", "a")] = -1
+        tok.ids.setdefault("aa", tok.ids["a"])
+        self.svc.tok = tok
+        self.engine.tok = tok
+        short = agent(user="a" * 20)
+        short["loop_guard"] = False
+        long = agent(user="a" * 6000)
+        long["loop_guard"] = False
+        piece_lengths = []
+        merge = type(tok)._bpe
+
+        def observe(view, piece):
+            piece_lengths.append(len(piece))
+            return merge(view, piece)
+
+        with patch.object(request_fit, "MAX_PREPARATION_WORK", 120_000), patch.object(type(tok), "_bpe", observe):
+            matches = self.plan(self.request(short))
+            self.assertTrue(matches["fits"])
+            for path, header in (("/api/request-fit", None), ("/v1/chat/completions", matches["plan"])):
+                status, answer = self.post(path, self.request(long), header)
+                self.assertEqual(status, 400, answer)
+                self.assertEqual(answer["error"]["code"], "request_fit_work_limit")
+            self.assertGreaterEqual(max(piece_lengths), 6000)
+        self.assertFalse(self.engine.calls)
+
+    def test_fit_work_charges_each_reference_template_pass_before_rendering(self):
+        history = [{"role": "assistant", "content": "x"}] * 190
+        work = request_fit.PreparationWork(None)
+        work.remaining = 52_000
+        self.svc.template.render(history, _fit_work=work)
+        with patch("serve.ds41_encoding.encode_messages") as encode:
+            with self.assertRaisesRegex(request_fit.FitError, "preparation work limit"):
+                self.svc.template.render(history, _fit_work=work)
+            encode.assert_not_called()
+
+    def test_fit_upload_cutoff_ends_both_active_trickles_and_returns_permits(self):
+        raw = self.request(agent())
+        proof = self.plan(raw)["plan"]
+        held = queue.Queue()
+        begin = request_fit.Upload.__init__
+        stop = threading.Event()
+
+        def observe(upload, *args):
+            begin(upload, *args)
+            held.put(upload)
+
+        def drip(conn, data):
+            while not stop.wait(0.02):
+                try:
+                    conn.sendall(data)
+                except OSError:
+                    return
+
+        with patch.object(request_fit, "MAX_UPLOAD_SECONDS", 0.6), patch.object(request_fit.Upload, "__init__", observe), \
+                patch.object(self.svc, "_prepare_chat_prompt", wraps=self.svc._prepare_chat_prompt) as render:
+            with socket.create_connection(self.server.server_address, timeout=3) as first, \
+                 socket.create_connection(self.server.server_address, timeout=3) as second, ThreadPoolExecutor(2) as pool:
+                first.sendall(b"POST /api/request-fit HTTP/1.0\r\nHost: localhost\r\nContent-Length: 900\r\n\r\n")
+                second.sendall(("POST /v1/chat/completions HTTP/1.0\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n"
+                                f"X-Maya-Request-Fit: {proof}\r\n\r\n").encode())
+                futures = (pool.submit(drip, first, b" "), pool.submit(drip, second, b"1\r\n \r\n"))
+                try:
+                    held.get(timeout=2)
+                    held.get(timeout=2)
+                    self.assertEqual(self.post("/api/request-fit", raw)[0], 503)
+                    for conn in (first, second):
+                        with http.client.HTTPResponse(conn) as response:
+                            response.begin()
+                            self.assertEqual(response.status, 408)
+                            self.assertEqual(json.loads(response.read())["error"]["code"], "request_fit_upload_timeout")
+                    render.assert_not_called()
+                finally:
+                    stop.set()
+                    for future in futures:
+                        future.result(timeout=2)
+        self.assertTrue(self.svc._request_fit_work.acquire(timeout=2))
+        self.assertTrue(self.svc._request_fit_work.acquire(timeout=2))
+        self.svc._request_fit_work.release()
+        self.svc._request_fit_work.release()
+        self.assertTrue(self.plan(raw)["fits"])
         self.assertFalse(self.engine.calls)
 
     def test_fit_admission_bounds_both_legs_and_releases_after_disconnect(self):
@@ -415,3 +500,52 @@ class RequestFitTests(unittest.TestCase):
                 self.assertNotEqual(current.incarnation, original.incarnation)
                 self.assertEqual(list(engine.generate([1], 1, {}, threading.Event(), fit_worker=current)), [2])
                 self.assertTrue(replacement_pipe.getvalue().startswith("GEN 1"))
+
+    def test_closing_fitted_serial_generation_after_replacement_only_drains_original_worker(self):
+        for old_terminal in ("eof", "error", "stall"):
+            with self.subTest(terminal=old_terminal):
+                engine = StrataEngine.__new__(StrataEngine)
+                engine.multi = 0
+                engine.can_stop = True
+                engine.ended = False
+                engine._parse_done = lambda _: None
+                engine._ended_itself = lambda *_: None
+                original_pipe, replacement_pipe = io.StringIO(), io.StringIO()
+                destroyed = []
+                engine.proc = SimpleNamespace(stdin=original_pipe, poll=lambda: None, wait=lambda **_: None,
+                                              kill=lambda: destroyed.append("original"))
+                original_lines = queue.Queue()
+                original_lines.put("T 2")
+                engine.lines = original_lines
+                engine._publish_fit_worker()
+                original = engine.fit_worker()
+                tokens = engine.generate([1], 2, {}, threading.Event(), fit_worker=original)
+                self.assertEqual(next(tokens), 2)
+                self.assertEqual(original_pipe.getvalue(), "GEN 2 1\n")
+                engine.proc = SimpleNamespace(stdin=replacement_pipe, poll=lambda: None, wait=lambda **_: None,
+                                              kill=lambda: destroyed.append("replacement"))
+                engine.lines = queue.Queue()
+                engine.lines.put("T 3")
+                engine.lines.put("DONE 1")
+                engine._publish_fit_worker()
+                replacement = engine.fit_worker()
+                if old_terminal == "eof":
+                    original_lines.put(None)
+                if old_terminal == "error":
+                    original_lines.put("ERR old error")
+                    original_lines.put("DONE 1")
+                with patch("serve.server.ENGINE_STALL_S", 1), patch.object(engine, "_stall_check", return_value="old worker stalled") as stall:
+                    if old_terminal == "stall":
+                        with patch.object(original_lines, "get", side_effect=queue.Empty):
+                            tokens.close()
+                        stall.assert_called_once()
+                        self.assertIs(stall.call_args.kwargs["fit_worker"], original)
+                    else:
+                        tokens.close()
+                self.assertEqual(original_pipe.getvalue(), "GEN 2 1\nSTOP\n")
+                self.assertEqual(replacement_pipe.getvalue(), "")
+                self.assertEqual(destroyed, ["original"] if old_terminal == "stall" else [])
+                self.assertIs(engine.fit_worker(), replacement)
+                with replacement.lines.mutex:
+                    self.assertEqual(list(replacement.lines.queue), ["T 3", "DONE 1"])
+                self.assertEqual(list(engine.generate([1], 1, {}, threading.Event(), fit_worker=replacement)), [3])
