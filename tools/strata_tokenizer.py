@@ -15,6 +15,7 @@ emoji (4-byte), combining marks, whitespace runs, and C0 control bytes.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import pathlib
@@ -279,7 +280,10 @@ class Tokenizer:
         segmentation and a plausible token count.
         """
         parts = list(word)
+        checkpoint = getattr(self, "_encode_checkpoint", None)
         while len(parts) > 1:
+            if checkpoint is not None:
+                checkpoint()
             best, best_rank = None, None
             for i in range(len(parts) - 1):
                 r = self.ranks.get((parts[i], parts[i + 1]))
@@ -289,6 +293,14 @@ class Tokenizer:
                 break
             parts[best:best + 2] = [parts[best] + parts[best + 1]]
         return parts
+
+    def with_private_caches(self, checkpoint):
+        """Share vocabulary and merge tables while keeping encoding memos local to this view."""
+        view = copy.copy(self)
+        view._encode_checkpoint = checkpoint
+        for attr in ("_piece_memo", "_seg_cache", "_seg_lock", "_seg_tokens", "_bytes_cache"):
+            view.__dict__.pop(attr, None)
+        return view
 
     def _encode_plain(self, text: str) -> list[int]:
         # a piece always encodes to the same ids, so they are remembered (a prompt repeats most of its words, and an
@@ -300,7 +312,10 @@ class Tokenizer:
         if self.__dict__.get("_nfc"):
             import unicodedata
             text = unicodedata.normalize("NFC", text)
-        for piece in self._re.findall(text):
+        checkpoint = getattr(self, "_encode_checkpoint", None)
+        for index, piece in enumerate(self._re.findall(text)):
+            if checkpoint is not None and index % 256 == 0:
+                checkpoint()
             hit = memo.get(piece)
             if hit is not None:
                 out.extend(hit)

@@ -312,6 +312,12 @@ slowest while the caches fill with what you use.
   A changed plan returns `request_fit_changed` or `request_fit_unavailable`. An undersized resident returns
   `request_does_not_fit`. A refusal after streaming begins carries its error code and ends the stream.
 
+  Both fit phases allow up to 32 MiB of UTF-8 JSON, subject to the server's lower configured body limit.
+  They enforce a depth of 64 and a budget of 131,072 JSON delimiters, including serialized tool arguments.
+  Two uploads or preparations can run at once. Further fit work returns `request_fit_busy` before reading
+  a body. The authenticated generation keeps all native conversation places available and selects the same
+  worker incarnation again at the serialized GEN command.
+
   Both fit phases use the caller's tool order and the same DeepSeek renderer, including forced tool openings,
   thinking, and history notes. Planning reads settings without changing the inference queue, render caches,
   guard counters, or resident state. Tools stay client-side. Media, attachments, server-side MCP and detached

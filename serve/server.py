@@ -1111,6 +1111,7 @@ class StrataEngine:
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None):
+        self._fit_worker = None
         self.spawn = (exe, list(args), cwd, log, env)   # to start it again after it died (issue #27)
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
@@ -1187,6 +1188,29 @@ class StrataEngine:
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.lines: queue.Queue = queue.Queue()
         threading.Thread(target=self._pump, args=(self.proc, self.lines), daemon=True).start()
+        if not self.__dict__.get("_fit_restarting"):
+            self._publish_fit_worker()
+
+    def _publish_fit_worker(self):
+        self._fit_worker = request_fit.NativeWorker(uuid.uuid4().hex, self.proc, self.lines)
+
+    def fit_worker(self):
+        worker = getattr(self, "_fit_worker", None)
+        if worker is None or not self._fit_worker_is_current(worker):
+            raise request_fit.FitError("request_fit_unavailable", "The fitted native worker has been replaced or retired.", 409)
+        return worker
+
+    def _fit_worker_is_current(self, worker):
+        return self._fit_worker is worker and self.proc is worker.process and self.alive()
+
+    def _fit_gen_pipe(self, worker, cancel):
+        # Select the child only after serializing GEN. Subsequent retirement may
+        # break this pipe, but a replacement cannot receive the original command.
+        if cancel.is_set():
+            raise request_fit.FitError("request_fit_cancelled", "The fitted request was cancelled before generation.", 409)
+        if not self._fit_worker_is_current(worker):
+            raise request_fit.FitError("request_fit_unavailable", "The fitted native worker has been replaced or retired.", 409)
+        return worker.process.stdin
 
     def _context_cost(self, offset: int):
         """What this start's context costs in VRAM, from the GLM engine's own start lines ("CUDA0 VRAM before the
@@ -1363,13 +1387,16 @@ class StrataEngine:
         state["base"], state["t"], state["next"] = now, t, age + ENGINE_STALL_S   # working: look again a window later
         return None
 
-    def _end(self, why: str):
+    def _end(self, why: str, *, fit_worker=None):
         """End a stuck engine now; the next request starts it again (Service.run)."""
         print(f"[maya] {why}", flush=True)
-        self.ended = True
+        proc = self.proc if fit_worker is None else fit_worker.process
+        if proc is self.proc:
+            self._fit_worker = None
+            self.ended = True
         try:
-            self.proc.kill()
-            self.proc.wait(timeout=20)
+            proc.kill()
+            proc.wait(timeout=20)
         except (OSError, subprocess.TimeoutExpired):
             pass
 
@@ -1381,6 +1408,7 @@ class StrataEngine:
 
     def restart(self):
         """Start the engine again (the same command) after it died; the new process has its own line queue."""
+        self._fit_worker = None
         try:
             self.proc.kill()
             self.proc.wait(timeout=20)
@@ -1400,6 +1428,7 @@ class StrataEngine:
         rids, routes, routes_lock = self._rids, self._routes, self._routes_lock
         ctx = self.max_context
         self.ended, self.end_reason = False, ""
+        self._fit_restarting = True
         try:
             self.__init__(*self.spawn)
         except Exception:
@@ -1410,8 +1439,11 @@ class StrataEngine:
             self.info = {**info, **self.info}
             self._rids, self._routes, self._routes_lock = rids, routes, routes_lock
             raise
+        finally:
+            self._fit_restarting = False
         self._rids, self._routes, self._routes_lock = rids, routes, routes_lock
         self.info = {**info, **self.info}
+        self._publish_fit_worker()
 
     @property
     def last(self) -> dict:
@@ -1629,12 +1661,15 @@ class StrataEngine:
         so a line without the key is the line - and the answer - as before).  An engine without a direction ignores it."""
         return " ablate=1" if sampling.get("ablate") is True else ""
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, *, fit_worker=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
         if self.multi:
-            yield from self._generate_multi(ids, max_new, sampling, cancel, embeddings)
+            if fit_worker is None:
+                yield from self._generate_multi(ids, max_new, sampling, cancel, embeddings)
+            else:
+                yield from self._generate_multi(ids, max_new, sampling, cancel, embeddings, fit_worker=fit_worker)
             return
         ends0 = self._asked_end()                         # (_ended_itself: what the server asked of the engine)
         self.__dict__.setdefault("_paused", set()).discard(None)
@@ -1645,16 +1680,20 @@ class StrataEngine:
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
         try:
             turn_mark("gen_start")
-            if prompt_memo_on():
-                self.proc.stdin.write(f"{head} {join_ids_memo(self.__dict__.setdefault('_join_memo', {}), ids)}\n")
+            if fit_worker is None and prompt_memo_on():
+                payload = join_ids_memo(self.__dict__.setdefault('_join_memo', {}), ids)
             else:
-                self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+                payload = ",".join(str(int(t)) for t in ids)
+            line = f"{head} {payload}\n"
+            pipe = self.proc.stdin if fit_worker is None else self._fit_gen_pipe(fit_worker, cancel)
+            pipe.write(line)
             turn_mark("gen_written")
-            self.proc.stdin.flush()
+            pipe.flush()
             turn_mark("gen_flushed")
         except OSError:                                  # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         done = False
+        lines = self.lines if fit_worker is None else fit_worker.lines
         heard, stall = time.monotonic(), {}               # the last line's time; the stall watchdog's samples
         # logprobs: a token is held until its LP line, which the engine writes right after its T line (an engine that
         # writes none for it: the token goes on at the next other line, without them)
@@ -1662,18 +1701,24 @@ class StrataEngine:
         try:
             while True:
                 try:
-                    line = self.lines.get(timeout=10)
+                    line = (self.lines if fit_worker is None else lines).get(timeout=10)
                 except queue.Empty:
                     if lp_wait is not None:
                         t, lp_wait = lp_wait, None
                         yield t
                     if cancel.is_set():
                         return
+                    if fit_worker is not None and not self._fit_worker_is_current(fit_worker):
+                        done = True
+                        raise request_fit.FitError("request_fit_unavailable", "The fitted native worker has been retired.", 409)
                     if ENGINE_STALL_S > 0:
                         why = self._stall_check(heard, stall)
                         if why:
                             done = True                   # no STOP and no drain: nothing is listening
-                            self._end(why)
+                            if fit_worker is None:
+                                self._end(why)
+                            else:
+                                self._end(why, fit_worker=fit_worker)
                             raise EngineDied(why)
                     yield None
                     continue
@@ -1724,14 +1769,18 @@ class StrataEngine:
                     return
                 elif line.startswith("ERR"):
                     done = True
-                    self._done_after_err()        # (maya-ds4 / maya-mm3 end the request with a DONE after it)
+                    if fit_worker is None:
+                        self._done_after_err()
+                    else:
+                        self._done_after_err(lines)
                     raise ValueError(line[4:].strip())
         finally:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 if self.can_stop:
                     try:
-                        self.proc.stdin.write("STOP\n")
-                        self.proc.stdin.flush()
+                        stop_pipe = self.proc.stdin if fit_worker is None else pipe
+                        stop_pipe.write("STOP\n")
+                        stop_pipe.flush()
                     except OSError:
                         pass
                 # Not bounded like the multi one: one conversation shares one line queue, so going on before this
@@ -1744,7 +1793,7 @@ class StrataEngine:
                 said, stall = False, {}
                 while True:
                     try:
-                        line, quiet = self.lines.get(timeout=5), False
+                        line, quiet = (self.lines if fit_worker is None else lines).get(timeout=5), False
                     except queue.Empty:
                         line, quiet = None, True
                     # (looked at on every line too: a prompt's progress lines go on while its chunk is read)
@@ -1780,18 +1829,19 @@ class StrataEngine:
     # after (in the same flush), the GLM engine none for most errors - so a short wait, not DRAIN_S.
     ERR_DONE_S = 0.5
 
-    def _done_after_err(self):
+    def _done_after_err(self, lines=None):
         """After an ERR (single stream): take the DONE the engine may print after it, so the next request does not read
         that stale DONE as its own end (it returned an empty answer).  STAT / NOTE lines meanwhile are handled; the
         wait ends at another line, at the engine's end or after ERR_DONE_S."""
+        lines = self.lines if lines is None else lines
         end = time.monotonic() + self.ERR_DONE_S
         while True:
             try:
-                line = self.lines.get(timeout=max(0.01, end - time.monotonic()))
+                line = lines.get(timeout=max(0.01, end - time.monotonic()))
             except queue.Empty:
                 return
             if line is None:
-                self.lines.put(None)
+                lines.put(None)
                 return
             if line.startswith("DONE"):
                 return
@@ -1832,7 +1882,7 @@ class StrataEngine:
         except OSError:
             pass
 
-    def _generate_multi(self, ids, max_new, sampling, cancel, embeddings=None):
+    def _generate_multi(self, ids, max_new, sampling, cancel, embeddings=None, *, fit_worker=None):
         """generate() on an engine that runs several conversations: this request's GEN carries rid=<id>, its lines come
         back through its own queue (_route), and STOP <id> ends it alone."""
         rid = next(self._rids)
@@ -1846,10 +1896,14 @@ class StrataEngine:
         keys = self.sampling_keys(sampling or {}) + f" rid={rid}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
+        started = fit_worker is None  # preserve the legacy cleanup behavior
         try:
             try:
-                self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
-                self.proc.stdin.flush()
+                line = f"{head} {','.join(str(int(t)) for t in ids)}\n"
+                pipe = self.proc.stdin if fit_worker is None else self._fit_gen_pipe(fit_worker, cancel)
+                started = True
+                pipe.write(line)
+                pipe.flush()
             except OSError:
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
             heard, stall = time.monotonic(), {}
@@ -1874,11 +1928,17 @@ class StrataEngine:
                         yield t
                     if cancel.is_set():
                         return
+                    if fit_worker is not None and not self._fit_worker_is_current(fit_worker):
+                        done = True
+                        raise request_fit.FitError("request_fit_unavailable", "The fitted native worker has been retired.", 409)
                     if ENGINE_STALL_S > 0:
                         why = self._stall_check(heard, stall)
                         if why:
                             done = True
-                            self._end(why)
+                            if fit_worker is None:
+                                self._end(why)
+                            else:
+                                self._end(why, fit_worker=fit_worker)
                             raise EngineDied(why)
                     quiet = time.monotonic() - heard
                     if REQUEST_QUIET_S > 0 and quiet >= REQUEST_QUIET_S:
@@ -1888,8 +1948,9 @@ class StrataEngine:
                               f"and giving its place in the queue back (MAYA_REQUEST_QUIET_S={REQUEST_QUIET_S:.0f})",
                               flush=True)
                         try:
-                            self.proc.stdin.write(f"STOP {rid}\n")
-                            self.proc.stdin.flush()
+                            stop_pipe = self.proc.stdin if fit_worker is None else pipe
+                            stop_pipe.write(f"STOP {rid}\n")
+                            stop_pipe.flush()
                         except OSError:
                             pass
                         done = True                        # nothing of its own to drain: later lines are dropped
@@ -1935,10 +1996,11 @@ class StrataEngine:
                     done = True
                     raise ValueError(line.split(None, 2)[2].strip() if len(f) > 2 else "engine error")
         finally:
-            if not done:                                  # the consumer stopped early: stop this request, drain it
+            if started and not done:                      # a possibly issued GEN owns cleanup on the same pipe
                 try:
-                    self.proc.stdin.write(f"STOP {rid}\n")
-                    self.proc.stdin.flush()
+                    stop_pipe = self.proc.stdin if fit_worker is None else pipe
+                    stop_pipe.write(f"STOP {rid}\n")
+                    stop_pipe.flush()
                 except OSError:
                     pass
                 # The drain is bounded: an engine that does not honour the STOP (or whose DONE for this rid was
@@ -1964,7 +2026,7 @@ class StrataEngine:
             self.__dict__.get("_paused", set()).discard(rid)
             self._tls.rid = None
 
-    def pause(self, keep: bool = False):
+    def pause(self, keep: bool = False, *, fit_worker=None, cancel=None):
         """End the request in flight at its next step and keep the conversation's state with what it wrote (the
         fair slices: prompt + written tokens then continues with one token to read).  The tokens it still writes
         before its DONE come as usual.  keep (a request's first slice): the engine first sets its prompt's state
@@ -1974,11 +2036,12 @@ class StrataEngine:
         if rid is None and self.multi:
             self._ask_end()
         try:
+            pipe = self.proc.stdin if fit_worker is None else self._fit_gen_pipe(fit_worker, cancel)
             if rid is not None:
-                self.proc.stdin.write(f"PAUSE {rid}{' keep' if keep else ''}\n")
+                pipe.write(f"PAUSE {rid}{' keep' if keep else ''}\n")
             else:
-                self.proc.stdin.write("PAUSE keep\n" if keep else "PAUSE\n")
-            self.proc.stdin.flush()
+                pipe.write("PAUSE keep\n" if keep else "PAUSE\n")
+            pipe.flush()
         except OSError:
             pass
 
@@ -1995,6 +2058,7 @@ class StrataEngine:
     def close(self):
         """QUIT, then wait for the engine to end: with kept conversations (MAYA_GLM_SLOT_KEEP) it first writes the
         one it holds, so it gets MAYA_ENGINE_QUIT_S seconds (50; llama-swap's unloadTimeout should exceed it)."""
+        self._fit_worker = None
         wait = float(os.environ.get("MAYA_ENGINE_QUIT_S", "50") or 50)
         self._ask_end()
         try:
@@ -2970,6 +3034,7 @@ class Service:
                  fit_max_tokens: bool = False):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self._request_fit_key = os.urandom(32)
+        self._request_fit_work = threading.BoundedSemaphore(request_fit.MAX_PREPARATIONS)
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
@@ -3124,7 +3189,7 @@ class Service:
             raise ValueError("logprobs: this model's engine does not report token log-probabilities (the DeepSeek "
                              "engine does - update Maya (./maya.sh --setup) if it is that one)")
 
-    def render_ids(self, messages, tools, kwargs, suffix="", *, pure=False) -> list[int]:
+    def render_ids(self, messages, tools, kwargs, suffix="", *, pure=False, tokenizer=None) -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
         tokenized.  A special token's text inside a message or a tool is encoded as that text; only the literals the
         template (or the suffix) writes are special tokens."""
@@ -3161,10 +3226,11 @@ class Service:
                     raise RuntimeError("MAYA_PROMPT_MEMO: the ids differ from the whole prompt's")
                 print(f"[maya] prompt memo verified: {len(ids)} ids", flush=True)
             return ids
+        tokenizer = self.tok if tokenizer is None else tokenizer
         if not changed:
-            return self.tok.encode(prompt + suffix, parse_special=True)
+            return tokenizer.encode(prompt + suffix, parse_special=True)
         prompt, plain = unmark_literals(prompt, self.literals)
-        return self.tok.encode(prompt + suffix, parse_special=True, plain=plain)
+        return tokenizer.encode(prompt + suffix, parse_special=True, plain=plain)
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
@@ -4125,7 +4191,7 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
-    def _prepare_chat_prompt(self, messages, tools, kwargs, guard, *, settings=None, notes=None):
+    def _prepare_chat_prompt(self, messages, tools, kwargs, guard, *, settings=None, notes=None, tokenizer=None):
         """Render the initial prompt, including forced tools and the history guard. A tool_choice that requires a call ("_force_tool": "" any, else the tool's name)
         starts the answer with the call's opening, thinking off; that text goes back in kwargs["_prefill"] for run().
         With the loop guard (`guard`, else the server's) a tool call the model keeps making with the same result gets
@@ -4133,15 +4199,17 @@ class Service:
         answer (kwargs["_blocked"] for run(), _block_suffixes); and in a conversation that repeats itself an answer
         may not end the turn short (kwargs["_blocked"]["_keep"], _keep_suffix)."""
         on = self.loop_guard if guard is None else guard
-        blocked = loop_guard.tool_blocked(messages) if on else {}
-        looping = bool(blocked) or bool(on and loop_guard.echoes(messages))
+        cache_gists = settings is None
+        blocked = loop_guard.tool_blocked(messages, cache_gists=cache_gists) if on else {}
+        looping = bool(blocked) or bool(on and loop_guard.echoes(messages, cache_gists=cache_gists))
         asked = messages                            # (the request's own, before the prompt leaves anything out)
         if on:
-            noted = self._tool_repeat(messages, notes)
+            noted = self._tool_repeat(messages, notes, cache_gists=cache_gists)
             if blocked and len(noted) == len(messages) and messages and messages[-1].get("role") == "user" \
                     and loop_guard.go_on(messages[-1]):     # "continue": which calls stay blocked, said at once
                 noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
-            messages = self._collapse(messages, notes, limit=settings.collapse_limit if settings else None) + noted[len(messages):]
+            messages = self._collapse(messages, notes, limit=settings.collapse_limit if settings else None,
+                                      cache_gists=cache_gists) + noted[len(messages):]
         given, force = kwargs, kwargs.get("_force_tool")
         kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
         if force is not None and tools:
@@ -4185,11 +4253,11 @@ class Service:
             # Hy4-flash: GLM's form under its own suffixed tags, inside its <tool_calls:..> wrapper.  The prompt gets
             # the opening as its template writes it; the parser reads it in GLM's spelling, as it reads the answer
             given["_prefill"], prefill = CALL_START + (force or ""), self.template.hy4_call_open(force)
-        given["_blocked"] = self._block_suffixes(blocked, tools, kwargs, pure=settings is not None) if blocked and force is None else None
+        given["_blocked"] = self._block_suffixes(blocked, tools, kwargs, pure=settings is not None, tokenizer=tokenizer) if blocked and force is None else None
         if settings is not None and blocked and force is None and given["_blocked"] is None:
             raise request_fit.FitError("request_fit_unavailable", "The guarded continuation could not be rendered.", 409)
         if looping and tools and force is None and not loop_guard.answers_user(asked):   # (an answer to the user ends)
-            keep = self._keep_suffix(tools, kwargs)
+            keep = self._keep_suffix(tools, kwargs, tokenizer=tokenizer)
             if keep is not None:                     # (+ what the model said before: stops_short's `seen`)
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
         if getattr(self.template, "hy4", False) and getattr(self, "vision", None) is None:
@@ -4197,7 +4265,7 @@ class Service:
         if settings is None:
             ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: model's own ids)
         else:
-            ids = self.render_ids(messages, tools, kwargs, prefill, pure=True)
+            ids = self.render_ids(messages, tools, kwargs, prefill, pure=True, tokenizer=tokenizer)
         return ids, messages, kwargs, frozenset(blocked)
 
     def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None):
@@ -4365,12 +4433,12 @@ class Service:
         thinking = self._chat_thinking(tools, kwargs, given, self.think_end_id)
         return ids, thinking, max_new
 
-    def _chat_thinking(self, tools, kwargs, given, think_end):
+    def _chat_thinking(self, tools, kwargs, given, think_end, *, tokenizer=None):
         thinking = kwargs.get("enable_thinking", True) is not False
         if thinking and think_end is not None:
             # (the engine ends at its EOS token: a marker the model quotes inside its thinking would end the turn
             # there - run() goes on from the quote with THINK_NOTE, if the template opens the next thinking)
-            resume = self._keep_suffix(tools, kwargs, THINK_NOTE)
+            resume = self._keep_suffix(tools, kwargs, THINK_NOTE, tokenizer=tokenizer)
             if resume is not None and resume[1]:
                 given["_think_resume"] = resume
         return thinking
@@ -4659,12 +4727,13 @@ class Service:
         d = Detokenizer(self.tok)
         return d.push if d.inc is not None else (lambda t: self.tok.decode([t]))
 
-    def _block_suffixes(self, blocked, tools, kwargs, *, pure=False):
+    def _block_suffixes(self, blocked, tools, kwargs, *, pure=False, tokenizer=None):
         """{(name, args): (ToolRepeat, ids, thinks)}: for each blocked call (loop_guard.tool_blocked) the prompt that
         follows the model's completed tool-call block when the server answers it itself - its turn close, the tool
         result loop_guard.block_result, a user message loop_guard.block_note and the next assistant turn's opening
         (`thinks`: that opening is an open thinking block, which run() starts with loop_guard.block_steer).  None for
         a template with no supported call boundary or one that does not render a turn as a prefix of the next."""
+        tokenizer = self.tok if tokenizer is None else tokenizer
         call_end = CALL_END
         if getattr(self.template, "deepseek", False):
             from serve.ds41_encoding import dsml_token, tool_calls_block_name
@@ -4691,15 +4760,16 @@ class Service:
                 f += "</think>"                     # (as render_ids)
             if not f.startswith(p) or call_end not in p:
                 return None
-            out[key] = (rep, self.tok.encode(p[p.rindex(call_end) + len(call_end):] + f[len(p):], parse_special=True),
+            out[key] = (rep, tokenizer.encode(p[p.rindex(call_end) + len(call_end):] + f[len(p):], parse_special=True),
                         self._opens_thinking(f))
         return out
 
-    def _keep_suffix(self, tools, kwargs, note=loop_guard.KEEP_NOTE):
+    def _keep_suffix(self, tools, kwargs, note=loop_guard.KEEP_NOTE, *, tokenizer=None):
         """(ids, thinks): the prompt that follows the model's own last words when it would end its turn short in a
         conversation that repeats itself (loop_guard.stops_short) - the template's turn end, a user message
         `note` (default loop_guard.KEEP_NOTE) and the next assistant turn's opening (`thinks`: an open thinking
         block).  None for a template that does not render a turn as a prefix of the next."""
+        tokenizer = self.tok if tokenizer is None else tokenizer
         mark = "\u2063keep\u2063"                  # (the model's words, wherever the template puts them)
         head = [{"role": "user", "content": "."}, {"role": "assistant", "content": mark}]
         try:
@@ -4718,17 +4788,17 @@ class Service:
         tail = f[f.rindex(mark) + len(mark):]
         if not tail:
             return None
-        return (self.tok.encode(tail, parse_special=True), self._opens_thinking(f))
+        return (tokenizer.encode(tail, parse_special=True), self._opens_thinking(f))
 
     def _opens_thinking(self, prompt: str) -> bool:
         """Whether a rendered prompt ends in an open thinking block (Hy4-flash's is its suffixed <think:..>)."""
         opens = getattr(self.template, "opens_thinking", None)
         return bool(opens(prompt)) if callable(opens) else prompt.rstrip().endswith("<think>")
 
-    def _collapse(self, messages, notes=None, *, limit=None):
+    def _collapse(self, messages, notes=None, *, limit=None, cache_gists=True):
         """A conversation that carries a loop across turns (loop_guard.collapse): its prompt without what the model
         already wrote - only that prompt changes."""
-        c = loop_guard.collapse(messages, limit=limit)
+        c = loop_guard.collapse(messages, limit=limit, cache_gists=cache_gists)
         if c is None:
             return messages
         self._record_guard_preparation("collapsed",
@@ -4757,13 +4827,13 @@ class Service:
         with self.status_lock:
             self.loop_guard_counts["tool_blocked"] += 1
 
-    def _tool_repeat(self, messages, notes=None):
+    def _tool_repeat(self, messages, notes=None, *, cache_gists=True):
         """The loop guard across turns (loop_guard.tool_repeat): the request's last tool call, made again and again
         with the same arguments and the same result - a user message with loop_guard.tool_note() follows its result
         (inside the result GLM-5.3 ran the call again; as a message of its own it moved on).  Only this prompt changes:
         the client's conversation stays as it sent it (its next request matches the kept one up to that result, so
         only the tail is read again)."""
-        rep = loop_guard.tool_repeat(messages)
+        rep = loop_guard.tool_repeat(messages, cache_gists=cache_gists)
         if rep is None:
             return messages
         self._record_guard_preparation("tool_repeats",
@@ -4812,8 +4882,12 @@ class Service:
                 fit.check_gen(self, cur, left)
             last0 = getattr(self.engine, "last", None)
             smp_call, n_call = guard.sampling(smp, len(produced), left) if guard is not None else (smp, left)
-            gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
-                self.engine.generate(cur, n_call, smp_call, cancel)
+            if emb:
+                gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb)
+            elif fit is not None and fit.settings.worker is not None:
+                gen = fit.settings.engine.generate(cur, n_call, smp_call, cancel, fit_worker=fit.settings.worker)
+            else:
+                gen = self.engine.generate(cur, n_call, smp_call, cancel)
             slice_s, t0, cut, pausing, claimed = fair_slice_seconds(), None, False, False, False
             act, got, closed = None, 0, False           # the loop guard's action; this call's tokens; a soft close
             try:
@@ -4853,7 +4927,10 @@ class Service:
                         if getattr(self.engine, "can_pause", False):
                             # PAUSE: the engine keeps the state with what it wrote; the tokens it still writes
                             # before its DONE go to the client as usual, so the next prompt continues that state
-                            self.engine.pause(keep=len(cur) == len(ids))   # its first slice
+                            if fit is not None and fit.settings.worker is not None:
+                                fit.settings.engine.pause(keep=len(cur) == len(ids), fit_worker=fit.settings.worker, cancel=cancel)
+                            else:
+                                self.engine.pause(keep=len(cur) == len(ids))   # its first slice
                             pausing = True
                         else:
                             cut = True
@@ -6279,13 +6356,16 @@ def make_handler(svc: Service):
             digest = hashlib.sha256((self._response_owner() + "\0" + value).encode("ascii")).hexdigest()
             return digest, next(thread_order)
 
-        def _body(self) -> bytes:
+        def _body(self, *, fit_limit=False) -> bytes:
             """The request body: Content-Length checked first (a bad one is a 400, one over body_limit() a 413 before
             anything is read), or a Transfer-Encoding: chunked one from a relay that does not buffer it."""
             limit = body_limit()
+            if fit_limit:
+                limit = min(limit, request_fit.MAX_BODY_BYTES)
+
             te = self.headers.get("Transfer-Encoding", "") or ""
             if te.split(",")[-1].strip().lower() == "chunked":
-                parts, total = [], 0
+                parts, total = (bytearray() if fit_limit else []), 0
                 while True:
                     line = self.rfile.readline(1025)
                     try:
@@ -6298,16 +6378,17 @@ def make_handler(svc: Service):
                         for _ in range(64):                  # the trailers, up to the blank line
                             if self.rfile.readline(8193).strip() == b"":
                                 break
-                        return b"".join(parts)
+                        return bytes(parts) if fit_limit else b"".join(parts)
                     total += size
                     if total > limit:
-                        self.close_connection = True
-                        raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
-                                           "(MAYA_MAX_BODY_MIB raises the limit)")
+                        raise self._body_too_large(limit, fit_limit)
                     piece = self.rfile.read(size)
                     if len(piece) != size or self.rfile.read(2) != b"\r\n":
                         raise BadBody(400, "malformed chunked request body")
-                    parts.append(piece)
+                    if fit_limit:
+                        parts.extend(piece)
+                    else:
+                        parts.append(piece)
             try:
                 length = int(self.headers.get("Content-Length", 0))
             except ValueError:
@@ -6315,10 +6396,16 @@ def make_handler(svc: Service):
             if length < 0:
                 raise BadBody(400, "invalid Content-Length")
             if length > limit:
-                self.close_connection = True                 # not read: the connection ends with the answer
-                raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
-                                   "(MAYA_MAX_BODY_MIB raises the limit)")
-            return self.rfile.read(length)
+                raise self._body_too_large(limit, fit_limit)
+            data = self.rfile.read(length)
+            if fit_limit and len(data) != length:
+                raise BadBody(400, "incomplete request body")
+            return data
+
+        def _body_too_large(self, limit, fit_limit):
+            self.close_connection = True
+            suffix = "" if fit_limit else " (MAYA_MAX_BODY_MIB raises the limit)"
+            return BadBody(413, f"the request body is larger than {limit >> 20} MiB" + suffix)
 
         def _json(self, code, obj):
             body = json.dumps(obj, ensure_ascii=False).encode()
@@ -7128,21 +7215,12 @@ def make_handler(svc: Service):
                         return
                     self._json(200, svc.savings.report())
                     return
-                raw_ = self._body()
-                turn_mark("body")
                 fit_headers = self.headers.get_all(request_fit.HEADER, [])
                 if path == "/api/request-fit" or fit_headers:
-                    if path == "/api/request-fit" and not fit_headers:
-                        fit = request_fit.prepare(svc, raw_, CTX_SLACK, THINK_RESTARTS)
-                        self._json(200, fit.receipt())
-                        return
-                    if path != "/v1/chat/completions" or len(fit_headers) != 1 or not re.fullmatch(
-                            r"[0-9a-f]{64}", fit_headers[0]):
-                        raise request_fit.FitError("invalid_request_fit", "The request fit header is invalid here.")
-                    fit = request_fit.prepare(svc, raw_, CTX_SLACK, THINK_RESTARTS)
-                    fit.authorize(fit_headers[0])
-                    self._openai(fit.request, fit)
+                    self._fit_request(path, fit_headers)
                     return
+                raw_ = self._body()
+                turn_mark("body")
                 req = json.loads(raw_ or b"{}")
                 turn_mark("json")
                 if not isinstance(req, dict):
@@ -7207,6 +7285,44 @@ def make_handler(svc: Service):
                 # a field of the wrong shape (Strata: a 400 with the traceback in the log, not a dropped connection)
                 traceback.print_exc()
                 self._fail(400, "invalid_request_error", f"malformed request ({type(e).__name__}: {e})")
+
+        def _fit_request(self, path, headers):
+            plan_only = path == "/api/request-fit" and not headers
+            if not plan_only and (path != "/v1/chat/completions" or len(headers) != 1 or
+                                  not re.fullmatch(r"[0-9a-f]{64}", headers[0])):
+                raise request_fit.FitError("invalid_request_fit", "The request fit header is invalid here.")
+            if not svc._request_fit_work.acquire(blocking=False):
+                raise request_fit.FitError("request_fit_busy", "The fit preparation limit is occupied.", 503)
+            cancel = threading.Event()
+            try:
+                try:
+                    raw = self._fit_body()
+                    watch_client(self, cancel)
+                    try:
+                        fit = request_fit.prepare(svc, raw, CTX_SLACK, THINK_RESTARTS, cancel=cancel)
+                    except request_fit.FitError:
+                        raise
+                    except (KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError, OverflowError, AssertionError):
+                        raise request_fit.FitError("invalid_request_fit", "The request fit body could not be rendered.") from None
+                    if not plan_only:
+                        fit.authorize(headers[0])
+                finally:
+                    svc._request_fit_work.release()
+                if plan_only:
+                    self._json(200, fit.receipt())
+                else:
+                    self._openai(fit.request, fit, cancel=cancel)
+            finally:
+                cancel.set()
+
+        def _fit_body(self):
+            try:
+                return self._body(fit_limit=True)
+            except BadBody as e:
+                code = "request_fit_body_limit" if e.status == 413 else "invalid_request_fit"
+                raise request_fit.FitError(code, str(e), e.status) from None
+            except TimeoutError:
+                raise request_fit.FitError("request_fit_upload_timeout", "The fit request upload timed out.", 408) from None
 
         def _props(self):
             model = parse_qs(urlsplit(self.path).query).get("model", [svc.model])[0]
@@ -7480,7 +7596,7 @@ def make_handler(svc: Service):
                 if emb:
                     Path(emb).unlink(missing_ok=True)
 
-        def _openai(self, req, fit=None):
+        def _openai(self, req, fit=None, *, cancel=None):
             if fit is not None:
                 fit.settings.check(svc)
                 req = {**req, "_inference_thread": self.inference_thread, "_api": "openai"}
@@ -7511,9 +7627,10 @@ def make_handler(svc: Service):
                 req = {**req, "_think_resume": kw.get("_think_resume")}
                 req = {**req, "_think_max": kw.get("_think_max")}          # (GLM-5.3: Max's long budget, Service.asked_max)
                 _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
-            cancel = threading.Event()
-            if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
-                watch_client(self, cancel)
+            if cancel is None:
+                cancel = threading.Event()
+                if not (req.get("stream") and req.get("strata_resume") is True):  # the web app can run detached
+                    watch_client(self, cancel)
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             if fit is not None:

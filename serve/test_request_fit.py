@@ -1,19 +1,26 @@
 """The DeepSeek request-fit wire through Maya's own renderer and a CPU engine."""
 import copy
+import io
+import itertools
+import queue
+import socket
 import hashlib
 import http.client
 import json
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from serve import frontend, loop_guard
+from serve import frontend, loop_guard, request_fit
 from serve.frontend import ChatTemplate
 from serve.request_fit import hidden_bound
-from serve.server import CTX_SLACK, Server, Service, make_handler
+from serve.server import CTX_SLACK, Server, Service, StrataEngine, make_handler
 from serve.test_deepseek_tool_block import call
 from serve.test_loop_guard import DeepTok, DS_EOS, agent
+from serve.test_prompt_memo import make_tokenizer
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "tools" / "ds4" / "chat_template.jinja"
 
@@ -238,3 +245,173 @@ class RequestFitTests(unittest.TestCase):
             self.assertEqual(status, 400, answer)
             self.assertEqual(answer["error"]["code"], "invalid_request_fit")
         self.assertFalse(self.engine.calls)
+
+    def test_completed_tool_results_leave_gist_cache_unchanged_during_fit(self):
+        body = agent(*[("fixture repeated", f"cached result {i}") for i in range(loop_guard.TOOL_BLOCK)])
+        body["chat_template_kwargs"] = {"enable_thinking": False}
+        raw = self.request(body, 1200)
+        with patch.dict("os.environ", {"MAYA_PROMPT_MEMO": "1"}):
+            # Seed one matching result so the proof catches cache hits as well as inserts.
+            loop_guard._gist_memo(json.dumps(body["messages"][-1]["content"]))
+            before = loop_guard._gist_memo.cache_info()
+            plan = self.plan(raw)
+            self.assertGreater(plan["hidden_growth"], 0)
+            self.assertEqual(before, loop_guard._gist_memo.cache_info())
+            status, refusal = self.post("/v1/chat/completions", raw + b" ", plan["plan"])
+            self.assertEqual(status, 409, refusal)
+            self.assertFalse(self.engine.calls)
+            self.assertEqual(before, loop_guard._gist_memo.cache_info())
+            status, answer = self.post("/v1/chat/completions", raw, plan["plan"])
+            self.assertEqual(status, 200, answer)
+            self.assert_native_bound(plan)
+            self.assertEqual(before, loop_guard._gist_memo.cache_info())
+
+            status, answer = self.post("/v1/chat/completions", raw)
+            self.assertEqual(status, 200, answer)
+            self.assertGreater(loop_guard._gist_memo.cache_info().hits, before.hits)
+
+    def test_real_tokenizer_uses_private_caches_for_planning_and_checked_render(self):
+        tok = make_tokenizer("deepseek3", [DS_EOS], ["<think>", "</think>"])
+        self.svc.tok = tok
+        tok.encode("cached first segment " * 150)
+        tok.encode("cached later segment " * 150)
+        before = (dict(tok._piece_memo), list(tok._seg_cache.items()), tok._seg_tokens)
+        body = agent(user="different uncached segment " * 150)
+        raw = self.request(body)
+        with patch.dict("os.environ", {"MAYA_PROMPT_MEMO": "1"}):
+            plan = self.plan(raw)
+            self.assertEqual(before, (tok._piece_memo, list(tok._seg_cache.items()), tok._seg_tokens))
+            status, refused = self.post("/v1/chat/completions", raw + b" ", plan["plan"])
+            self.assertEqual(status, 409, refused)
+            self.assertEqual(before, (tok._piece_memo, list(tok._seg_cache.items()), tok._seg_tokens))
+        # The cloned view must use the same vocab and split/merge implementation.
+        text = "cached first segment " * 150 + "</think> changed literal"
+        self.assertEqual(tok.encode(text, parse_special=True), tok.with_private_caches(lambda: None).encode(text, parse_special=True))
+        self.assertFalse(self.engine.calls)
+
+    def raw_post(self, path, fields, body=b""):
+        with socket.create_connection(self.server.server_address, timeout=5) as conn:
+            conn.sendall(f"POST {path} HTTP/1.0\r\nHost: localhost\r\n{fields}\r\n\r\n".encode() + body)
+            response = http.client.HTTPResponse(conn)
+            try:
+                response.begin()
+                return response.status, json.loads(response.read())
+            finally:
+                response.close()
+
+    def test_both_fit_legs_refuse_oversized_uploads_before_reading_or_rendering(self):
+        with patch.object(self.svc, "_prepare_chat_prompt", wraps=self.svc._prepare_chat_prompt) as render:
+            for path, extra in (("/api/request-fit", ""), ("/v1/chat/completions", "\r\nX-Maya-Request-Fit: " + "a"*64)):
+                over = request_fit.MAX_BODY_BYTES + 1
+                status, answer = self.raw_post(path, f"Content-Length: {over}" + extra)
+                self.assertEqual(status, 413, answer)
+                self.assertEqual(answer["error"]["code"], "request_fit_body_limit")
+                status, answer = self.raw_post(path, "Transfer-Encoding: chunked" + extra, f"{over:x}\r\n".encode())
+                self.assertEqual(status, 413, answer)
+                self.assertEqual(answer["error"]["code"], "request_fit_body_limit")
+            render.assert_not_called()
+        self.assertFalse(self.engine.calls)
+
+    def test_both_fit_legs_refuse_deep_wide_and_malformed_json_before_rendering(self):
+        nested = "[" * 1600 + "0" + "]" * 1600
+        top = b'{"messages":' + nested.encode() + b'}'
+        history = agent(("prior", "result"))
+        history["messages"][-2]["tool_calls"][0]["function"]["arguments"] = json.dumps(nested)
+        deep_argument = self.request(history)
+        wide = b'{"messages":[' + b'0,' * (request_fit.MAX_JSON_FIELDS + 1) + b'0]}'
+        with patch.object(self.svc, "_prepare_chat_prompt", wraps=self.svc._prepare_chat_prompt) as render:
+            for path, header in (("/api/request-fit", None), ("/v1/chat/completions", "b"*64)):
+                for raw, code in ((top, "request_fit_shape_limit"), (deep_argument, "request_fit_shape_limit"),
+                                  (wide, "request_fit_shape_limit"), (b'{"messages":[}', "invalid_request_fit")):
+                    status, answer = self.post(path, raw, header)
+                    self.assertEqual(status, 400, answer)
+                    self.assertEqual(answer["error"]["code"], code)
+            render.assert_not_called()
+        self.assertFalse(self.engine.calls)
+
+    def test_fit_shape_allows_large_real_text_and_ignores_quoted_json_delimiters(self):
+        raw = self.request(agent(user='turn with "quoted [braces { and commas,]}"\\ ' * 24000))
+        plan = self.plan(raw)
+        self.assertGreater(plan["input_tokens"], 900_000)
+        self.assertFalse(self.engine.calls)
+
+    def test_fit_admission_bounds_both_legs_and_releases_after_disconnect(self):
+        raw = self.request(agent())
+        renders = queue.Queue()
+        allow = threading.Event()
+        original = request_fit.prepare
+
+        def hold(*args, cancel=None, **kwargs):
+            renders.put(cancel)
+            if not allow.wait(8):
+                raise AssertionError("fit fixture was not released")
+            return original(*args, cancel=cancel, **kwargs)
+
+        with patch("serve.request_fit.prepare", side_effect=hold), ThreadPoolExecutor(1) as executor:
+            with socket.create_connection(self.server.server_address, timeout=5) as disconnected:
+                disconnected.sendall(
+                    f"POST /api/request-fit HTTP/1.0\r\nHost: localhost\r\nContent-Length: {len(raw)}\r\n\r\n".encode() + raw)
+                first_cancel = renders.get(timeout=5)
+                second = executor.submit(self.post, "/api/request-fit", raw)
+                renders.get(timeout=5)
+                for path, header in (("/api/request-fit", None), ("/v1/chat/completions", "b"*64)):
+                    status, answer = self.post(path, raw, header)
+                    self.assertEqual(status, 503, answer)
+                    self.assertEqual(answer["error"]["code"], "request_fit_busy")
+                disconnected.shutdown(socket.SHUT_RDWR)
+                self.assertTrue(first_cancel.wait(5))
+                allow.set()
+                self.assertEqual(second.result(timeout=5)[0], 200)
+            # No permit leaks when the cancelled worker unwinds. Two can still enter.
+            self.assertTrue(self.svc._request_fit_work.acquire(timeout=5))
+            self.assertTrue(self.svc._request_fit_work.acquire(timeout=5))
+            self.svc._request_fit_work.release()
+            self.svc._request_fit_work.release()
+        self.assertTrue(self.plan(raw)["fits"])
+
+    def test_fit_worker_is_rechecked_after_serializing_gen_even_with_multiple_places(self):
+        for places in (0, 2):
+            with self.subTest(places=places):
+                engine = StrataEngine.__new__(StrataEngine)
+                engine.multi = places
+                engine.ended = False
+                engine._routes, engine._routes_lock = {}, threading.Lock()
+                engine._rids, engine._tls = itertools.count(1), threading.local()
+                engine.lines = queue.Queue()
+                engine._parse_done = lambda _: None
+                engine._ended_itself = lambda *_: None
+                first_pipe = io.StringIO()
+                engine.proc = SimpleNamespace(stdin=first_pipe, poll=lambda: None)
+                engine._publish_fit_worker()
+                original = engine.fit_worker()
+                engine_ref = engine
+
+                class RecordingPipe(io.StringIO):
+                    def write(self, line):
+                        if places:
+                            rid = int(next(field[4:] for field in line.split() if field.startswith("rid=")))
+                            engine_ref._routes[rid].put(f"T {rid} 2")
+                            engine_ref._routes[rid].put(f"DONE {rid} 1")
+                        else:
+                            engine_ref.lines.put("T 2")
+                            engine_ref.lines.put("DONE 1")
+                        return super().write(line)
+
+                replacement_pipe = RecordingPipe()
+
+                class ReplaceDuringSerialization:
+                    def __int__(self):
+                        engine_ref.proc = SimpleNamespace(stdin=replacement_pipe, poll=lambda: None)
+                        engine_ref.lines = queue.Queue()
+                        engine_ref._publish_fit_worker()
+                        return 1
+
+                with self.assertRaisesRegex(request_fit.FitError, "replaced or retired"):
+                    list(engine.generate([ReplaceDuringSerialization()], 1, {}, threading.Event(), fit_worker=original))
+                self.assertEqual(first_pipe.getvalue(), "")
+                self.assertEqual(replacement_pipe.getvalue(), "")
+                self.assertEqual(engine._routes, {})
+                current = engine.fit_worker()
+                self.assertNotEqual(current.incarnation, original.incarnation)
+                self.assertEqual(list(engine.generate([1], 1, {}, threading.Event(), fit_worker=current)), [2])
+                self.assertTrue(replacement_pipe.getvalue().startswith("GEN 1"))

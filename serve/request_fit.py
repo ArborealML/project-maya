@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 from dataclasses import dataclass
 
 from serve import loop_guard
@@ -15,6 +16,11 @@ from serve.frontend import deepseek_keep_thinking, openai_to_messages
 FORMAT = "maya-deepseek-fit-v1"
 HEADER = "X-Maya-Request-Fit"
 MAX_CONTEXT = (1 << 31) - 1
+MAX_BODY_BYTES = 32 << 20
+MAX_PREPARATIONS = 2
+MAX_JSON_DEPTH = 64
+MAX_JSON_FIELDS = 131_072
+JSON_STRUCTURE = re.compile(rb'\\[\s\S]|["{}\[\],:]')
 
 # Use the same OpenAI conversion for both phases. Exclude modes which can add
 # material after that conversion, such as attachments, MCP or detached jobs.
@@ -54,8 +60,32 @@ def _text(value):
         part["type"] == "text" and isinstance(part["text"], str) for part in value)
 
 
+def _bounded_json(raw, remaining=MAX_JSON_FIELDS):
+    quoted = False
+    depth = 0
+    for match in JSON_STRUCTURE.finditer(raw):
+        symbol = match.group()
+        if symbol == b'"':
+            quoted = not quoted
+        elif not quoted and len(symbol) == 1:
+            remaining -= 1
+            if symbol in (b"{", b"["):
+                depth += 1
+            elif symbol in (b"}", b"]"):
+                depth -= 1
+            if depth > MAX_JSON_DEPTH or remaining < 0:
+                raise FitError("request_fit_shape_limit", "The request exceeds the fit JSON shape limit.")
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object,
+                          parse_constant=_unexpected_constant), remaining
+    except FitError:
+        raise
+    except (ValueError, RecursionError, OverflowError):
+        raise _invalid() from None
+
+
 def read_request(raw):
-    req = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_unexpected_constant)
+    req, remaining = _bounded_json(raw)
     if not isinstance(req, dict) or req.keys() - REQUEST_FIELDS:
         raise _invalid()
     limits = [req[k] for k in ("max_tokens", "max_completion_tokens") if k in req]
@@ -76,6 +106,25 @@ def read_request(raw):
             raise _invalid()
         if not (_text(content) or content is None and role == "assistant"):
             raise _invalid()
+        calls = message.get("tool_calls", [])
+        if not isinstance(calls, list):
+            raise _invalid()
+        for call in calls:
+            fn = call.get("function") if isinstance(call, dict) else None
+            if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
+                raise _invalid()
+            # The DeepSeek adapter accepts JSON arguments and twice-encoded
+            # strings. Preflight both levels before it parses either of them.
+            arguments = fn.get("arguments")
+            for _ in range(2):
+                if not isinstance(arguments, str):
+                    break
+                if not arguments.strip():
+                    break
+                try:
+                    arguments, remaining = _bounded_json(arguments.encode("utf-8"), remaining)
+                except UnicodeError:
+                    raise _invalid() from None
     template = req.get("chat_template_kwargs", {})
     if not isinstance(template, dict) or template.keys() - {"enable_thinking", "preserve_thinking", "reasoning_effort"}:
         raise _invalid()
@@ -92,6 +141,13 @@ def _json(value):
 
 def _unavailable():
     return FitError("request_fit_unavailable", "The qualified DeepSeek resident or fit settings changed.", 409)
+
+
+@dataclass(frozen=True)
+class NativeWorker:
+    incarnation: str
+    process: object
+    lines: object
 
 
 @dataclass(frozen=True)
@@ -127,7 +183,8 @@ class FitSettings:
             reserve = max(0, int(os.environ.get("MAYA_GLM_THINK_RESERVE", "1024") or 1024))
         except ValueError:
             raise _unavailable() from None
-        return cls(engine, getattr(engine, "proc", None), svc.template, svc.tok, svc.model, window, copy.deepcopy(svc.shared),
+        worker = engine.fit_worker() if hasattr(engine, "fit_worker") else None
+        return cls(engine, worker, svc.template, svc.tok, svc.model, window, copy.deepcopy(svc.shared),
                    copy.deepcopy(svc.sampling_defaults), svc.default_effort, bool(svc.loop_guard),
                    loop_guard.collapse_limit(), deepseek_keep_thinking(), svc.think_budget, reserve, svc.think_end_id,
                    tuple(sorted(svc.stop_ids)), tuple(sorted(svc.eos_ids)),
@@ -142,7 +199,7 @@ class FitSettings:
     def digest_fields(self):
         return (self.model, self.window, self.shared, self.sampling, self.default_effort, self.loop_guard,
                 self.collapse_limit, self.keep_thinking, self.think_budget, self.think_reserve, self.think_end, self.stop, self.eos,
-                id(self.engine), id(self.worker), id(self.template), id(self.tokenizer),
+                id(self.engine), self.worker.incarnation if self.worker is not None else None, id(self.template), id(self.tokenizer),
                 self.template_digest)
 
 
@@ -212,8 +269,13 @@ def hidden_bound(tok, kwargs, output, think_end, think_restarts):
     return growth
 
 
-def prepare(svc, raw, slack, think_restarts):
+def prepare(svc, raw, slack, think_restarts, *, cancel=None):
+    def checkpoint():
+        if cancel is not None and cancel.is_set():
+            raise FitError("request_fit_cancelled", "The fit request was cancelled.", 409)
+
     req, output = read_request(raw)
+    checkpoint()
     settings = FitSettings.read(svc)
     if req.get("model") != settings.model:
         raise FitError("invalid_request_fit", "Request fit requires the resident model's canonical identifier.")
@@ -222,10 +284,14 @@ def prepare(svc, raw, slack, think_restarts):
     messages, tools, kwargs = openai_to_messages(req, deepseek=True, pure_tools=True)
     guard = req.get("loop_guard", settings.loop_guard)
     notes = []
+    tokenizer = settings.tokenizer
+    if hasattr(tokenizer, "with_private_caches"):
+        tokenizer = tokenizer.with_private_caches(checkpoint)
     ids, _, render_kwargs, guard_keys = svc._prepare_chat_prompt(messages, tools, kwargs, guard,
-                                                               settings=settings, notes=notes)
-    thinking = svc._chat_thinking(tools, render_kwargs, kwargs, settings.think_end)
-    growth = hidden_bound(settings.tokenizer, kwargs, output, settings.think_end, think_restarts)
+        settings=settings, notes=notes, tokenizer=tokenizer)
+    thinking = svc._chat_thinking(tools, render_kwargs, kwargs, settings.think_end, tokenizer=tokenizer)
+    growth = hidden_bound(tokenizer, kwargs, output, settings.think_end, think_restarts)
+    checkpoint()
     if len(ids) + output + growth + slack > MAX_CONTEXT:
         raise FitError("request_fit_bound_exceeded", "The conservative continuation bound exceeds the supported context range.")
     settings.check(svc)
