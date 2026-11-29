@@ -579,7 +579,14 @@ def conv_chars(messages: list[dict]) -> int:
     return n
 
 
-def collapse(messages: list[dict]) -> Collapse | None:
+def collapse_limit() -> int:
+    try:
+        return int(os.environ.get("MAYA_LOOP_GUARD_COLLAPSE_MAX") or COLLAPSE_MAX_CHARS)
+    except ValueError:
+        return COLLAPSE_MAX_CHARS
+
+
+def collapse(messages: list[dict], *, limit: int | None = None) -> Collapse | None:
     """The prompt of a conversation that carries a loop (echoes()) without what the model already wrote: a paragraph
     of its reasoning or text that it wrote before (an earlier message, or earlier in the same one) is left out, and
     a round whose calls and results all repeat earlier ones (or the round just before, but for numbers and garbled
@@ -590,10 +597,8 @@ def collapse(messages: list[dict]) -> Collapse | None:
     nothing to leave out, or a conversation above COLLAPSE_MAX_CHARS (whose prompt must not change, #702)."""
     if not echoes(messages):
         return None
-    try:
-        limit = int(os.environ.get("MAYA_LOOP_GUARD_COLLAPSE_MAX") or COLLAPSE_MAX_CHARS)
-    except ValueError:          # (a setting that is not a number: the default, not a failed request)
-        limit = COLLAPSE_MAX_CHARS
+    if limit is None:
+        limit = collapse_limit()
     if limit and conv_chars(messages) > limit:
         return None          # a long conversation keeps its prompt whole: the engine's cache stays valid (#702)
     out, seen, made, paras, rounds, i, last = [], set(), set(), 0, 0, 0, None

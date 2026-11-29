@@ -1,0 +1,238 @@
+"""Read-only planning and a generation fence for DeepSeek text chat."""
+from __future__ import annotations
+
+import array
+import copy
+import hashlib
+import hmac
+import json
+import os
+from dataclasses import dataclass
+
+from serve import loop_guard
+from serve.frontend import deepseek_keep_thinking, openai_to_messages
+
+FORMAT = "maya-deepseek-fit-v1"
+HEADER = "X-Maya-Request-Fit"
+MAX_CONTEXT = (1 << 31) - 1
+
+# Use the same OpenAI conversion for both phases. Exclude modes which can add
+# material after that conversion, such as attachments, MCP or detached jobs.
+REQUEST_FIELDS = frozenset("""
+    model messages tools tool_choice max_tokens max_completion_tokens stream stream_options n
+    reasoning reasoning_effort chat_template_kwargs return_progress timings_per_token response_format
+    temperature top_p top_k min_p seed stop presence_penalty frequency_penalty repetition_penalty
+    penalty_last_n logprobs top_logprobs logit_bias ignore_eos loop_guard
+    """.split())
+MESSAGE_FIELDS = frozenset("role content name reasoning reasoning_content tool_calls tool_call_id".split())
+
+
+class FitError(ValueError):
+    def __init__(self, code, message, status=400):
+        super().__init__(message)
+        self.code, self.status = code, status
+
+
+def _unique_object(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise FitError("invalid_request_fit", "Request fit requires unique JSON fields.")
+    return result
+
+
+def _unexpected_constant(_):
+    raise FitError("invalid_request_fit", "Request fit requires finite JSON numbers.")
+
+
+def _invalid():
+    return FitError("invalid_request_fit", "Request fit requires a supported DeepSeek text chat with one explicit positive output limit.")
+
+
+def _text(value):
+    return isinstance(value, str) or isinstance(value, list) and all(
+        isinstance(part, dict) and part.keys() == {"type", "text"} and
+        part["type"] == "text" and isinstance(part["text"], str) for part in value)
+
+
+def read_request(raw):
+    req = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_unexpected_constant)
+    if not isinstance(req, dict) or req.keys() - REQUEST_FIELDS:
+        raise _invalid()
+    limits = [req[k] for k in ("max_tokens", "max_completion_tokens") if k in req]
+    if len(limits) != 1 or type(limits[0]) is not int or not 1 <= limits[0] <= MAX_CONTEXT:
+        raise _invalid()
+    if "n" in req and (type(req["n"]) is not int or req["n"] != 1):
+        raise _invalid()
+    if any(k in req and type(req[k]) is not bool for k in ("loop_guard", "stream", "ignore_eos")):
+        raise _invalid()
+    messages = req.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise _invalid()
+    for message in messages:
+        if not isinstance(message, dict) or message.keys() - MESSAGE_FIELDS:
+            raise _invalid()
+        role, content = message.get("role"), message.get("content")
+        if role not in ("system", "developer", "user", "assistant", "tool"):
+            raise _invalid()
+        if not (_text(content) or content is None and role == "assistant"):
+            raise _invalid()
+    template = req.get("chat_template_kwargs", {})
+    if not isinstance(template, dict) or template.keys() - {"enable_thinking", "preserve_thinking", "reasoning_effort"}:
+        raise _invalid()
+    if any(k in template and type(template[k]) is not bool for k in ("enable_thinking", "preserve_thinking")):
+        raise _invalid()
+    if "reasoning" in req and (not isinstance(req["reasoning"], dict) or req["reasoning"].keys() - {"effort"}):
+        raise _invalid()
+    return req, limits[0]
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def _unavailable():
+    return FitError("request_fit_unavailable", "The qualified DeepSeek resident or fit settings changed.", 409)
+
+
+@dataclass(frozen=True)
+class FitSettings:
+    engine: object
+    worker: object
+    template: object
+    tokenizer: object
+    model: str
+    window: int
+    shared: dict
+    sampling: dict
+    default_effort: str | None
+    loop_guard: bool
+    collapse_limit: int
+    keep_thinking: bool
+    think_budget: int
+    think_reserve: int
+    think_end: int | None
+    stop: tuple
+    eos: tuple
+    template_digest: str
+
+    @classmethod
+    def read(cls, svc):
+        engine = svc.engine
+        window = engine.max_context
+        if (not svc.template.deepseek or svc.template.qwen or svc.template.glm_dsa or
+                not 0 < window <= MAX_CONTEXT or hasattr(engine, "use") or svc.unloaded or svc.stopping or
+                svc.reloading() or svc.updater.busy() or (hasattr(engine, "alive") and not engine.alive())):
+            raise _unavailable()
+        try:
+            reserve = max(0, int(os.environ.get("MAYA_GLM_THINK_RESERVE", "1024") or 1024))
+        except ValueError:
+            raise _unavailable() from None
+        return cls(engine, getattr(engine, "proc", None), svc.template, svc.tok, svc.model, window, copy.deepcopy(svc.shared),
+                   copy.deepcopy(svc.sampling_defaults), svc.default_effort, bool(svc.loop_guard),
+                   loop_guard.collapse_limit(), deepseek_keep_thinking(), svc.think_budget, reserve, svc.think_end_id,
+                   tuple(sorted(svc.stop_ids)), tuple(sorted(svc.eos_ids)),
+                   hashlib.sha256(svc.template.source.encode()).hexdigest())
+
+    def check(self, svc):
+        current = self.read(svc)
+        if current.engine is not self.engine or current.worker is not self.worker or current.template is not self.template or (
+                current.tokenizer is not self.tokenizer or current != self):
+            raise _unavailable()
+
+    def digest_fields(self):
+        return (self.model, self.window, self.shared, self.sampling, self.default_effort, self.loop_guard,
+                self.collapse_limit, self.keep_thinking, self.think_budget, self.think_reserve, self.think_end, self.stop, self.eos,
+                id(self.engine), id(self.worker), id(self.template), id(self.tokenizer),
+                self.template_digest)
+
+
+@dataclass
+class PreparedFit:
+    settings: FitSettings
+    request: dict
+    ids: list[int]
+    tools: list | None
+    thinking: bool
+    output_tokens: int
+    hidden_growth: int
+    slack: int
+    plan: str
+    request_sha256: str
+    guard: bool
+    guard_keys: frozenset
+    notes: list
+
+    @property
+    def required(self):
+        return len(self.ids) + self.output_tokens + self.hidden_growth + self.slack
+
+    def receipt(self):
+        return {"format": FORMAT, "plan": self.plan, "request_sha256": self.request_sha256,
+                "model": self.settings.model, "template_sha256": self.settings.template_digest,
+                "input_tokens": len(self.ids), "output_tokens": self.output_tokens,
+                "hidden_growth": self.hidden_growth, "native_slack": self.slack, "required_context": self.required,
+                "max_context": self.settings.window, "fits": self.required <= self.settings.window}
+
+    def authorize(self, token):
+        if not hmac.compare_digest(token, self.plan):
+            raise FitError("request_fit_changed", "The fit receipt does not match this request and resident.", 409)
+        if self.required > self.settings.window:
+            raise FitError("request_does_not_fit", "The verified request exceeds the resident context.")
+
+    def check_gen(self, svc, prompt, remaining):
+        self.settings.check(svc)
+        if not 0 < remaining <= self.output_tokens or (
+                len(prompt) + remaining + self.slack > min(self.settings.window, self.required)):
+            raise FitError("request_fit_violation", "The prepared context no longer permits this generation start.")
+
+
+def hidden_bound(tok, kwargs, output, think_end, think_restarts):
+    """A continuation carries its generated prefix plus only these server-authored tokens."""
+    def keep_bound(ids, thinks, attempts):
+        if not thinks:
+            return attempts * len(ids)
+        steers = max(len(tok.encode(loop_guard.keep_steer(i))) for i in range(1, len(loop_guard.KEEP_STEERS) + 1))
+        return attempts * (len(ids) + max(steers, int(think_end is not None)))
+
+    blocked = kwargs.get("_blocked") or {}
+    growth = 0
+    for key, (repeat, ids, thinks) in blocked.items():
+        if key == "_keep":
+            continue
+        # The final STEERS form repeats. Each blocked retry consumes at least
+        # one token of the verified total output, including the ending token.
+        steer = max(len(tok.encode(loop_guard.block_steer(repeat, key[1], i)))
+                    for i in range(1, len(loop_guard.STEERS) + 1)) if thinks else 0
+        growth = max(growth, len(ids) + steer)
+    growth *= output
+    if keep := blocked.get("_keep"):
+        growth += keep_bound(keep[0], keep[1], loop_guard.KEEP_MAX)
+    if resume := kwargs.get("_think_resume"):
+        growth += keep_bound(*resume, think_restarts)
+    return growth
+
+
+def prepare(svc, raw, slack, think_restarts):
+    req, output = read_request(raw)
+    settings = FitSettings.read(svc)
+    if req.get("model") != settings.model:
+        raise FitError("invalid_request_fit", "Request fit requires the resident model's canonical identifier.")
+    req = svc.with_shared(req, "openai", settings.shared)
+    svc.check_request(req)
+    messages, tools, kwargs = openai_to_messages(req, deepseek=True, pure_tools=True)
+    guard = req.get("loop_guard", settings.loop_guard)
+    notes = []
+    ids, _, render_kwargs, guard_keys = svc._prepare_chat_prompt(messages, tools, kwargs, guard,
+                                                               settings=settings, notes=notes)
+    thinking = svc._chat_thinking(tools, render_kwargs, kwargs, settings.think_end)
+    growth = hidden_bound(settings.tokenizer, kwargs, output, settings.think_end, think_restarts)
+    if len(ids) + output + growth + slack > MAX_CONTEXT:
+        raise FitError("request_fit_bound_exceeded", "The conservative continuation bound exceeds the supported context range.")
+    settings.check(svc)
+    raw_digest = hashlib.sha256(raw).hexdigest()
+    ids_digest = hashlib.sha256(array.array("I", ids)).hexdigest()
+    material = _json((FORMAT, raw_digest, settings.digest_fields(), ids_digest, output, growth, slack))
+    plan = hmac.new(svc._request_fit_key, material, hashlib.sha256).hexdigest()
+    req = {**req, "_prefill": kwargs.get("_prefill"), "_blocked": kwargs.get("_blocked"),
+           "_think_resume": kwargs.get("_think_resume"), "loop_guard": guard}
+    return PreparedFit(settings, req, ids, tools, thinking, output, growth, slack, plan, raw_digest, guard, guard_keys, notes)

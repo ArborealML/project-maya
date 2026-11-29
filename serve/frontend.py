@@ -138,7 +138,7 @@ class ChatTemplate:
             thinking = kwargs.get("enable_thinking") is not False and options.get("enable_thinking") is not False
             prompt = encode_messages(history, thinking_mode="thinking" if thinking else "chat",
                                      reasoning_effort=options.get("reasoning_effort"),
-                                     drop_thinking=not deepseek_keep_thinking())
+                                     drop_thinking=not kwargs.get("_fit_keep_thinking", deepseek_keep_thinking()))
             # The reference encoder always opens a generation turn after a user,
             # tool result or late system message. Expose Jinja's opt-out without
             # changing the pinned encoder or removing explicit task tokens.
@@ -700,7 +700,7 @@ def check_messages(req: dict, key: str = "messages") -> None:
 
 
 def openai_to_messages(req: dict, deepseek: bool = False,
-                       glm_dsa: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+                       glm_dsa: bool = False, *, pure_tools: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  glm_dsa (GLM-5.3's template,
     ChatTemplate.glm_dsa): the tool call ids and clear_thinking go to the template too."""
     check_messages(req)
@@ -734,7 +734,11 @@ def openai_to_messages(req: dict, deepseek: bool = False,
         # same stabilization as the legacy branch - the encoder renders tools at the prompt's head,
         # so a client's registration-order swap would otherwise break the engine's prompt-prefix reuse.
         # tools_from_openai_format already returns flat dicts keyed by the namespace-qualified name.
-        tools = stable_tool_order(tools_from_openai_format(declared)) if declared else None
+        tools = tools_from_openai_format(declared) if declared else None
+        # Fit planning and matched generation use the supplied order. They do not
+        # read or populate an order learned from other conversations.
+        if not pure_tools:
+            tools = stable_tool_order(tools)
         if req.get("tool_choice") == "none":
             tools = None
             for message in messages:

@@ -300,6 +300,26 @@ slowest while the caches fill with what you use.
   streamed as the model writes them, and a long prompt's reading progress too when a request asks for it
   (`"return_progress": true`). A web page served from another address can call it too once you allow its address
   (`"cors_origins"`, [docs/SETUP.md](docs/SETUP.md#web-pages-on-another-address)).
+- **DeepSeek request fit:** `POST /api/request-fit` plans a text Chat Completions request on the running
+  DeepSeek resident. Send the exact JSON bytes intended for `/v1/chat/completions`, including its canonical
+  `model` and exactly one positive integer output cap (`max_tokens` or `max_completion_tokens`). Use the
+  same API authentication as chat. The reply's `format` is `maya-deepseek-fit-v1`. It reports the
+  `request_sha256`, `template_sha256`, `model`, and the current `max_context`.
+  `required_context` adds the rendered `input_tokens`, reserved `output_tokens`, conservative
+  `hidden_growth`, and eight tokens of `native_slack`. The Boolean `fits` describes the current resident.
+  For a fitting request, send the same bytes to chat with the reply's `plan` in `X-Maya-Request-Fit`.
+  Maya rechecks the resident and prepared settings before generation and each internal continuation.
+  A changed plan returns `request_fit_changed` or `request_fit_unavailable`. An undersized resident returns
+  `request_does_not_fit`. A refusal after streaming begins carries its error code and ends the stream.
+
+  Both fit phases use the caller's tool order and the same DeepSeek renderer, including forced tool openings,
+  thinking, and history notes. Planning reads settings without changing the inference queue, render caches,
+  guard counters, or resident state. Tools stay client-side. Media, attachments, server-side MCP and detached
+  generation are outside this contract. For history that blocks repeated tool calls, the bound includes the
+  largest possible hidden continuation for every output token. A long output reservation can therefore exceed
+  the resident context even when the initial prompt is small. Verified generation reserves the requested
+  output allowance and keeps blocked calls out of the client's executable tools. Calls without the fit
+  header still use ordinary chat, and `/api/tokens` remains the context meter.
 - **Responses API:** `/v1/responses` supports text/image conversations, streaming, function tool calls,
   schema-validated output, background tasks with cancellation/replay, and optional shared in-memory history
   (`store:true`, `previous_response_id`). Responses are not stored by default. Options and limits:

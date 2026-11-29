@@ -171,6 +171,7 @@ from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
+from serve import request_fit  # noqa: E402
 from serve import glm_dsa_product, glm_dsa_tune  # noqa: E402  (GLM-5.3, glm-dsa: the pack test, its release gate, its knobs)
 from serve.glm_dsa_template import reads_images  # noqa: E402
 import maya_names  # noqa: E402  (tools/) the settings' names users see (MAYA_*) and the older ones the code reads
@@ -2968,6 +2969,7 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self._request_fit_key = os.urandom(32)
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
@@ -3122,12 +3124,13 @@ class Service:
             raise ValueError("logprobs: this model's engine does not report token log-probabilities (the DeepSeek "
                              "engine does - update Maya (./maya.sh --setup) if it is that one)")
 
-    def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
+    def render_ids(self, messages, tools, kwargs, suffix="", *, pure=False) -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
         tokenized.  A special token's text inside a message or a tool is encoded as that text; only the literals the
         template (or the suffix) writes are special tokens."""
-        memo = prompt_memo_on()
-        turn_mark("render_start")
+        memo = not pure and prompt_memo_on()
+        if not pure:
+            turn_mark("render_start")
         if memo:
             if getattr(self, "_lit_memo", None) is None:
                 self._lit_memo = LiteralMemo(self.literals)
@@ -3135,9 +3138,11 @@ class Service:
             marked, marked_tools, changed = self._lit_memo.mark_literals(messages, tools)
         else:
             marked, marked_tools, changed = mark_literals(messages, tools, self.literals)
-        turn_mark("marked")
+        if not pure:
+            turn_mark("marked")
         prompt = self.template.render(marked, tools=marked_tools, **kwargs)
-        turn_mark("rendered")
+        if not pure:
+            turn_mark("rendered")
         if kwargs.get("enable_thinking") is False and prompt.endswith("<think>"):
             # GLM-5.3's template opens the thinking block whatever it is told (no enable_thinking, and an effort it
             # does not know means 'max'): with thinking off the answer was written inside an open <think>.  Close
@@ -3174,9 +3179,9 @@ class Service:
                 print(f"[maya] could not save the shared settings: {e}", flush=True)
         return self.shared
 
-    def with_shared(self, req: dict, api: str) -> dict:
+    def with_shared(self, req: dict, api: str, defaults=None) -> dict:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
-        s = self.shared
+        s = self.shared if defaults is None else defaults
         if not s:
             return req
         req = dict(req)
@@ -4120,9 +4125,8 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
-    def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None):
-        """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
-        the rest of the context.  A tool_choice that requires a call ("_force_tool": "" any, else the tool's name)
+    def _prepare_chat_prompt(self, messages, tools, kwargs, guard, *, settings=None, notes=None):
+        """Render the initial prompt, including forced tools and the history guard. A tool_choice that requires a call ("_force_tool": "" any, else the tool's name)
         starts the answer with the call's opening, thinking off; that text goes back in kwargs["_prefill"] for run().
         With the loop guard (`guard`, else the server's) a tool call the model keeps making with the same result gets
         a note after that result (_tool_repeat); one it made again after TOOL_NUDGES such notes is blocked in this
@@ -4133,19 +4137,22 @@ class Service:
         looping = bool(blocked) or bool(on and loop_guard.echoes(messages))
         asked = messages                            # (the request's own, before the prompt leaves anything out)
         if on:
-            noted = self._tool_repeat(messages)
+            noted = self._tool_repeat(messages, notes)
             if blocked and len(noted) == len(messages) and messages and messages[-1].get("role") == "user" \
                     and loop_guard.go_on(messages[-1]):     # "continue": which calls stay blocked, said at once
                 noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
-            messages = self._collapse(messages) + noted[len(messages):]
+            messages = self._collapse(messages, notes, limit=settings.collapse_limit if settings else None) + noted[len(messages):]
         given, force = kwargs, kwargs.get("_force_tool")
         kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
         if force is not None and tools:
             kwargs["enable_thinking"] = False
         own_level = kwargs.get("reasoning_effort")  # (the request's own level, before the run config's below)
-        if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
-            kwargs = {**kwargs, **(deepseek_effort_kwargs(self.default_effort) if getattr(self.template, "deepseek", False)
-                                  else effort_kwargs(self.default_effort))}   # the run config's thinking level
+        default_effort = self.default_effort if settings is None else settings.default_effort
+        if settings is not None:
+            kwargs["_fit_keep_thinking"] = settings.keep_thinking
+        if default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
+            kwargs = {**kwargs, **(deepseek_effort_kwargs(default_effort) if getattr(self.template, "deepseek", False)
+                                  else effort_kwargs(default_effort))}   # the run config's thinking level
         if getattr(self.template, "glm_dsa", False):
             # GLM-5.3: the request asks for Max itself - its own level, not the run config's and not "auto" (the model's
             # default) - and its prompt is rendered at Max: run() may give it the long budget (think_budget_max,
@@ -4178,14 +4185,26 @@ class Service:
             # Hy4-flash: GLM's form under its own suffixed tags, inside its <tool_calls:..> wrapper.  The prompt gets
             # the opening as its template writes it; the parser reads it in GLM's spelling, as it reads the answer
             given["_prefill"], prefill = CALL_START + (force or ""), self.template.hy4_call_open(force)
-        given["_blocked"] = self._block_suffixes(blocked, tools, kwargs) if blocked and force is None else None
+        given["_blocked"] = self._block_suffixes(blocked, tools, kwargs, pure=settings is not None) if blocked and force is None else None
+        if settings is not None and blocked and force is None and given["_blocked"] is None:
+            raise request_fit.FitError("request_fit_unavailable", "The guarded continuation could not be rendered.", 409)
         if looping and tools and force is None and not loop_guard.answers_user(asked):   # (an answer to the user ends)
             keep = self._keep_suffix(tools, kwargs)
             if keep is not None:                     # (+ what the model said before: stops_short's `seen`)
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
         if getattr(self.template, "hy4", False) and getattr(self, "vision", None) is None:
             messages = hy4_tool_pictures_noted(messages)   # (a tool result's picture: a text note, not a 400)
-        ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
+        if settings is None:
+            ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: model's own ids)
+        else:
+            ids = self.render_ids(messages, tools, kwargs, prefill, pure=True)
+        return ids, messages, kwargs, frozenset(blocked)
+
+    def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None):
+        """Prepare the prompt and embeddings, then apply the legacy context/output policy."""
+        given = kwargs
+        ids, messages, kwargs, _ = self._prepare_chat_prompt(messages, tools, kwargs, guard)
+
         self.embeddings.path = None
         media = media_of(messages)
         if media and self.text_only() and getattr(self.template, "glm_dsa", False) and \
@@ -4343,14 +4362,18 @@ class Service:
                                       f"({len(ids)} tokens) + max tokens ({max_new}) exceeds the context; requests "
                                       "are never truncated")
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
+        thinking = self._chat_thinking(tools, kwargs, given, self.think_end_id)
+        return ids, thinking, max_new
+
+    def _chat_thinking(self, tools, kwargs, given, think_end):
         thinking = kwargs.get("enable_thinking", True) is not False
-        if thinking and self.think_end_id is not None:
+        if thinking and think_end is not None:
             # (the engine ends at its EOS token: a marker the model quotes inside its thinking would end the turn
             # there - run() goes on from the quote with THINK_NOTE, if the template opens the next thinking)
             resume = self._keep_suffix(tools, kwargs, THINK_NOTE)
             if resume is not None and resume[1]:
                 given["_think_resume"] = resume
-        return ids, thinking, max_new
+        return thinking
 
     def chat_prompt(self, req: dict):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
@@ -4636,7 +4659,7 @@ class Service:
         d = Detokenizer(self.tok)
         return d.push if d.inc is not None else (lambda t: self.tok.decode([t]))
 
-    def _block_suffixes(self, blocked, tools, kwargs):
+    def _block_suffixes(self, blocked, tools, kwargs, *, pure=False):
         """{(name, args): (ToolRepeat, ids, thinks)}: for each blocked call (loop_guard.tool_blocked) the prompt that
         follows the model's completed tool-call block when the server answers it itself - its turn close, the tool
         result loop_guard.block_result, a user message loop_guard.block_note and the next assistant turn's opening
@@ -4661,7 +4684,8 @@ class Service:
                 p = self.template.render(head, tools=tools, **{**kwargs, "add_generation_prompt": False})
                 f = self.template.render(head + tail, tools=tools, **kwargs)
             except Exception as e:                  # (a template that wants more than this: notes only)
-                print(f"[maya] loop guard: cannot block `{rep.name}` with this template ({e})", flush=True)
+                if not pure:
+                    print(f"[maya] loop guard: cannot block `{rep.name}` with this template ({e})", flush=True)
                 return None
             if kwargs.get("enable_thinking") is False and f.endswith("<think>"):
                 f += "</think>"                     # (as render_ids)
@@ -4701,18 +4725,24 @@ class Service:
         opens = getattr(self.template, "opens_thinking", None)
         return bool(opens(prompt)) if callable(opens) else prompt.rstrip().endswith("<think>")
 
-    def _collapse(self, messages):
+    def _collapse(self, messages, notes=None, *, limit=None):
         """A conversation that carries a loop across turns (loop_guard.collapse): its prompt without what the model
         already wrote - only that prompt changes."""
-        c = loop_guard.collapse(messages)
+        c = loop_guard.collapse(messages, limit=limit)
         if c is None:
             return messages
-        print(f"[maya] loop guard: the conversation repeats itself - left out of the prompt: {c.paragraphs} pieces "
-              f"of the model's own text it had written before, {c.rounds} tool rounds that repeat earlier ones",
-              flush=True)
-        with self.status_lock:
-            self.loop_guard_counts["collapsed"] += 1
+        self._record_guard_preparation("collapsed",
+            f"the conversation repeats itself - left out of the prompt: {c.paragraphs} pieces "
+            f"of the model's own text it had written before, {c.rounds} tool rounds that repeat earlier ones", notes)
         return c.messages
+
+    def _record_guard_preparation(self, counter, description, notes=None):
+        if notes is not None:
+            notes.append((counter, description))
+            return
+        print(f"[maya] loop guard: {description}", flush=True)
+        with self.status_lock:
+            self.loop_guard_counts[counter] += 1
 
     def _kept_going(self, kept, text):
         print(f"[maya] loop guard: the model would end its turn with nothing ({' '.join(text.split())[:80]!r}): "
@@ -4727,7 +4757,7 @@ class Service:
         with self.status_lock:
             self.loop_guard_counts["tool_blocked"] += 1
 
-    def _tool_repeat(self, messages):
+    def _tool_repeat(self, messages, notes=None):
         """The loop guard across turns (loop_guard.tool_repeat): the request's last tool call, made again and again
         with the same arguments and the same result - a user message with loop_guard.tool_note() follows its result
         (inside the result GLM-5.3 ran the call again; as a message of its own it moved on).  Only this prompt changes:
@@ -4736,10 +4766,8 @@ class Service:
         rep = loop_guard.tool_repeat(messages)
         if rep is None:
             return messages
-        print(f"[maya] loop guard: `{rep.name}` {rep.times} times with the same arguments and result: a note after it",
-              flush=True)
-        with self.status_lock:
-            self.loop_guard_counts["tool_repeats"] += 1
+        self._record_guard_preparation("tool_repeats",
+            f"`{rep.name}` {rep.times} times with the same arguments and result: a note after it", notes)
         return messages + [{"role": "user", "content": loop_guard.tool_note(rep)}]
 
     def _loop_noted(self, act, written: int):
@@ -4752,7 +4780,7 @@ class Service:
             c[{loop_guard.PENALTY: "penalised", loop_guard.CLOSE_THINKING: "thinking_closed",
                loop_guard.STOP: "stopped"}[act.kind]] += 1
 
-    def _sliced(self, ids, max_new, sampling, cancel, emb, hold, stat, guard=None) -> Iterator[int | None]:
+    def _sliced(self, ids, max_new, sampling, cancel, emb, hold, stat, guard=None, *, fit=None) -> Iterator[int | None]:
         """engine.generate(), in fair slices (MAYA_FAIR_SLICE_S): once this answer has been decoding that long and
         another request waits for the engine, the engine stops here, the FIFO goes to the next request and this one
         queues behind it.  Back in turn, it goes on with prompt + what it already wrote as the new prompt: the
@@ -4778,6 +4806,10 @@ class Service:
         soft_text = self._guard_piece() if isinstance(soft, int) and isinstance(think_end, int) else None
         tail_text = ""
         while True:
+            if fit is not None:
+                if left <= 0:
+                    break
+                fit.check_gen(self, cur, left)
             last0 = getattr(self.engine, "last", None)
             smp_call, n_call = guard.sampling(smp, len(produced), left) if guard is not None else (smp, left)
             gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
@@ -4907,6 +4939,8 @@ class Service:
             if self.stopping or cancel.is_set():
                 break
             if hasattr(self.engine, "alive") and not self.engine.alive():   # it died in the request in between
+                if fit is not None:
+                    fit.settings.check(self)
                 print("[maya] the engine had stopped; starting it again (a minute or two) ...", flush=True)
                 self.engine.restart()
             cur, left = list(ids) + produced, max_new - len(produced)
@@ -4923,9 +4957,10 @@ class Service:
             if guard.events and guard.events[-1].kind == loop_guard.STOP:
                 yield LOOP_STOP                         # (run(): the answer ends here, finish "stop")
 
-    def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
+    def run(self, ids, thinking, tools, max_new, sampling, cancel, *, fit=None) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..})."""
-        defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
+        defaults = ({**self.sampling_defaults, **self.shared} if fit is None else
+                    {**fit.settings.sampling, **fit.settings.shared})
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
@@ -4948,6 +4983,13 @@ class Service:
         # it takes (only max_tokens ends it, as any answer)
         blocked = dict((sampling or {}).get("_blocked") or {})
         keep = blocked.pop("_keep", None)           # (ids, thinks, seen): the answer may not end the turn short
+        blocked_keys = blocked if fit is None else fit.guard_keys
+
+        def may_emit(event):
+            return (fit is None or not blocked_keys or not event.kind.startswith("tool") or
+                    event.kind == "tool_call" and event.complete and
+                    (event.call.name, loop_guard.args_key(event.call.arguments)) not in blocked_keys)
+
         think_resume = (sampling or {}).get("_think_resume")   # (ids, thinks): a quoted marker inside the thinking
         think_restarts = 0                          # times the thinking was resumed in this answer
         said = []                                   # this engine call's text for the user (stops_short)
@@ -4991,7 +5033,7 @@ class Service:
                 if crossed:
                     lp_wait.clear()
             return evs
-        emb = getattr(self.embeddings, "path", None)
+        emb = getattr(self.embeddings, "path", None) if fit is None else None
         # Identity token: only a DONE line replaces engine.last, so a request that died, errored or was
         # disconnected must not have the PREVIOUS request's decode figures recorded as its own.
         engine_last0 = getattr(self.engine, "last", None)
@@ -5021,8 +5063,11 @@ class Service:
                     raise ValueError("the server is stopping: send the request again once the model is back")
                 if self.vision is not None and self.vision.owed:   # memory an encode borrowed, not back yet
                     self.vision.settle()
-                self.ensure_engine()   # after an idle unload, or issue #27: it died in an earlier request
-                self.engine_for(self.alone_reason(sampling, emb))   # (two GPUs: what runs on the AMD GPU alone)
+                if fit is None:
+                    self.ensure_engine()   # after an idle unload, or issue #27: it died in an earlier request
+                    self.engine_for(self.alone_reason(sampling, emb))   # (two GPUs: what runs on the AMD GPU alone)
+                else:
+                    fit.check_gen(self, ids, max_new)
                 with self.status_lock:
                     self.status.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
                                        started=time.time(), tool=None, tail="", max_tokens=max_new)
@@ -5037,7 +5082,8 @@ class Service:
                 # the thinking budget goes to the engine with the request: a reasoning block still open after that many
                 # tokens is closed there (its next token is </think>) and the answer follows in the same decode
                 in_think = bool(thinking) and self.think_end_id is not None   # (tracked with no budget too, #786)
-                budgeted = in_think and self.think_budget > 0   # (0 = no budget: the end token is still tracked)
+                configured_budget = self.think_budget if fit is None else fit.settings.think_budget
+                budgeted = in_think and configured_budget > 0   # (0 = no budget: the end token is still tracked)
                 # The thinking budget is the config's ("thinking_budget"); a request's max_tokens (or the context
                 # left) lowers it only when that output limit is tiny, THINK_TINY_LIMIT (1024) tokens or fewer - a
                 # side request such as a title, which must still get an answer: a reserve is kept for it (a quarter,
@@ -5045,7 +5091,7 @@ class Service:
                 # limit is the client's cap on the whole output and leaves the budget alone: a chat client's
                 # max_tokens=4096 used to cut the thinking to ~3K tokens and close it while the model was still
                 # reasoning. The forced </think> also consumes one token of max_new, so account for it.
-                think_budget = self.think_budget
+                think_budget = configured_budget
                 # GLM-5.3, a request that asks for Max itself (asked_max) while the budget is the default: the long
                 # budget (think_budget_max, 65536; the owner, 2026-11-07) as far as its room allows - max_new (its
                 # max_tokens, or the context left) keeps THINK_LONG_RESERVE for the answer - and never below the
@@ -5055,7 +5101,8 @@ class Service:
                     think_budget = min(top, max(think_budget, int(max_new) - THINK_LONG_RESERVE))
                 soft = None                             # (the budget closed at a sentence's or line's end: _sliced)
                 if budgeted and max_new and int(max_new) <= THINK_TINY_LIMIT:
-                    reserve_floor = max(0, int(os.environ.get("MAYA_GLM_THINK_RESERVE", "1024") or 1024))
+                    reserve_floor = (max(0, int(os.environ.get("MAYA_GLM_THINK_RESERVE", "1024") or 1024))
+                                     if fit is None else fit.settings.think_reserve)
                     reserve = max(int(max_new) // 4, min(reserve_floor, max(1, int(max_new) // 2)))
                     think_budget = max(1, min(think_budget, int(max_new) - reserve - 1))
                 elif budgeted:
@@ -5099,33 +5146,49 @@ class Service:
                                                          piece=self._guard_piece()) \
                             if guard_on else None       # (serve/loop_guard.py; a fresh one for a run again; leaves tool calls alone)
                         guards[:] = [guard] if guard is not None else []
-                        sliced, got = self._sliced(prompt, left, sampling, cancel, emb, hold, stat, guard), 0
+                        sliced = (self._sliced(prompt, left, sampling, cancel, emb, hold, stat, guard) if fit is None else
+                                  self._sliced(prompt, left, sampling, cancel, emb, hold, stat, guard, fit=fit))
+                        got = 0
                         try:
                             for t in sliced:
                                 got += t is not None
                                 yield t
                             return
                         except ValueError as e:
-                            if again or got or NONFINITE not in str(e):
+                            if fit is not None or again or got or NONFINITE not in str(e):
                                 raise
                             print(f"[maya] the engine's numbers went non-finite before the answer started ({e}): "
                                   "running the request again from token 0", flush=True)
                         finally:
                             sliced.close()
+                segment_start = 0
+
                 def segments():
                     """attempts(), and after a blocked call (seg["next"]) the engine again on that prompt.  That prompt
                     also holds the server's own tokens (the call's result or KEEP_NOTE, a steer), which max_new - n
                     does not count: the context's room caps it too (with an unlimited max_new, prepare's room, the
                     engine rejected prompt + max_new + CTX_SLACK > context).  SEGMENT separates one call's tokens
                     from the next's: the thinking restarts' drain stops at it, and the token loop skips it."""
+                    nonlocal segment_start
                     first = True
                     while True:
+                        remaining = max_new - n
+                        if fit is not None and remaining <= 0:
+                            return
+                        segment_start = n
                         if not first:
                             yield SEGMENT               # (a continuation begins: not a token, not a heartbeat)
                         first = False
                         room = self.engine.max_context - CTX_SLACK - len(seg["prompt"])
                         l0 = getattr(self.engine, "last", None)
-                        yield from attempts(seg["prompt"], max(1, min(max_new - n, room)))
+                        allowance = max(1, min(remaining, room)) if fit is None else remaining
+                        if fit is not None:
+                            fit.check_gen(self, seg["prompt"], allowance)
+                            if first_generation_notes:
+                                for counter, description in first_generation_notes:
+                                    self._record_guard_preparation(counter, description)
+                                first_generation_notes.clear()
+                        yield from attempts(seg["prompt"], allowance)
                         got = getattr(self.engine, "last", None)
                         if got is not None and got is not l0:   # (its DONE: the request's figures merge every call's)
                             calls.append(got)
@@ -5136,6 +5199,8 @@ class Service:
                 def flush():
                     nonlocal sent_call, answered
                     for ev in pending:
+                        if not may_emit(ev):
+                            continue
                         sent_call = sent_call or ev.kind == "tool_call"
                         answered = answered or ev.kind != "reasoning"
                         yield "event", ev
@@ -5150,12 +5215,14 @@ class Service:
                     key = (calls[0].call.name, loop_guard.args_key(calls[0].call.arguments))
                     return key if key in blocked else None
 
-                guard_on = self._loop_guard_on(sampling)
+                guard_on = self._loop_guard_on(sampling) if fit is None else fit.guard
+                first_generation_notes = [] if fit is None else list(fit.notes)
                 gen = segments()
                 answered = bool(pre_events)             # any answer (text or a call) went out yet
                 said_note = False                       # (a stop that already explains itself: the loop guard's)
                 for ev in pre_events:                   # a required call's opening (prepare put it in the prompt)
-                    yield "event", ev
+                    if may_emit(ev):
+                        yield "event", ev
                 try:
                     for t in gen:
                         if t is None:                   # heartbeat while the engine is quiet
@@ -5168,8 +5235,9 @@ class Service:
                             finish = "stop"
                             if held:
                                 for ev in parser.feed(held):
-                                    answered = answered or ev.kind != "reasoning"
-                                    yield "event", ev
+                                    if may_emit(ev):
+                                        answered = answered or ev.kind != "reasoning"
+                                        yield "event", ev
                                 held = ""
                             if not answered:             # (a model with no end-of-thinking token, still thinking)
                                 said_note = True
@@ -5279,6 +5347,9 @@ class Service:
                                 break
                             rep, suffix, thinks = blocked[key]
                             pending.clear()             # the call never goes out
+                            if fit is not None and (n <= segment_start or n >= max_new):
+                                finish = "length"
+                                break
                             called = False
                             tries[key] = tries.get(key, 0) + 1
                             self._tool_blocked(rep, tries[key])
@@ -5347,7 +5418,7 @@ class Service:
                                 reason_said.append(ev.text)
                             elif ev.kind == "tool_call":
                                 called = True
-                            if blocked and (pending or ev.kind.startswith("tool")):
+                            if blocked_keys and (pending or ev.kind.startswith("tool")):
                                 pending.append(ev)      # (a call: held back until the answer ends)
                             else:
                                 answered = answered or ev.kind != "reasoning"
@@ -5362,7 +5433,8 @@ class Service:
                     if held:                    # the run ended on what only looked like a marker's start
                         was = parser.state
                         for ev in with_lp(parser.feed(held), was):
-                            yield "event", ev
+                            if may_emit(ev):
+                                yield "event", ev
                         held = ""
                     if finish == "stop" and not answered and not said_note and (reason_said or think_restarts):
                         # DeepSeek writes the call it means to make in its thinking and can end the turn there: the
@@ -5381,7 +5453,7 @@ class Service:
                             for ev in new_parser(False).feed(thought):
                                 if ev.kind == "tool_call":
                                     last = ev
-                            if last is not None and (not blocked or (last.call.name, loop_guard.args_key(last.call.arguments)) not in blocked):
+                            if last is not None and (last.call.name, loop_guard.args_key(last.call.arguments)) not in blocked_keys:
                                 called, answered, salvaged = True, True, True
                                 yield "event", last
                         if not salvaged:
@@ -5419,7 +5491,8 @@ class Service:
                         if held:
                             was = parser.state
                             for ev in with_lp(parser.feed(held), was):
-                                yield "event", ev
+                                if may_emit(ev):
+                                    yield "event", ev
                             held = ""
                         raise EngineFault(f"the engine's numbers went non-finite after {n} tokens ({e}); the answer "
                                           "was cut there (not the token limit)") from e
@@ -7057,6 +7130,19 @@ def make_handler(svc: Service):
                     return
                 raw_ = self._body()
                 turn_mark("body")
+                fit_headers = self.headers.get_all(request_fit.HEADER, [])
+                if path == "/api/request-fit" or fit_headers:
+                    if path == "/api/request-fit" and not fit_headers:
+                        fit = request_fit.prepare(svc, raw_, CTX_SLACK, THINK_RESTARTS)
+                        self._json(200, fit.receipt())
+                        return
+                    if path != "/v1/chat/completions" or len(fit_headers) != 1 or not re.fullmatch(
+                            r"[0-9a-f]{64}", fit_headers[0]):
+                        raise request_fit.FitError("invalid_request_fit", "The request fit header is invalid here.")
+                    fit = request_fit.prepare(svc, raw_, CTX_SLACK, THINK_RESTARTS)
+                    fit.authorize(fit_headers[0])
+                    self._openai(fit.request, fit)
+                    return
                 req = json.loads(raw_ or b"{}")
                 turn_mark("json")
                 if not isinstance(req, dict):
@@ -7099,6 +7185,8 @@ def make_handler(svc: Service):
                     self._anthropic(req)
                 else:
                     self._json(404, {"error": {"message": "not found"}})
+            except request_fit.FitError as e:
+                self._json(e.status, {"error": {"type": "invalid_request_error", "code": e.code, "message": str(e)}})
             except BadBody as e:
                 self._fail(e.status, "invalid_request_error", str(e))
             except (JobError, StoreBusy) as e:
@@ -7392,36 +7480,44 @@ def make_handler(svc: Service):
                 if emb:
                     Path(emb).unlink(missing_ok=True)
 
-        def _openai(self, req):
-            req = svc.with_shared(req, "openai")
-            req["_inference_thread"] = self.inference_thread
-            req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
-            svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
-            messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False))
-            max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
-            use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
-            own = {t.get("name") for t in tools or []}
-            if use_mcp:
-                if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
-                    return
-                svc.mcp.wait(10)                                  # servers still starting (only right after start)
-                extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
-                use_mcp = bool(extra)
-                tools = (tools or []) + extra or None
-            turn_mark("prepare_start")
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
-            turn_mark("prepared")
-            if kw.get("_prefill"):                             # a required tool call starts the answer
-                req = {**req, "_prefill": kw["_prefill"]}
-            req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
-            req = {**req, "_think_resume": kw.get("_think_resume")}
-            req = {**req, "_think_max": kw.get("_think_max")}          # (GLM-5.3: Max's long budget, Service.asked_max)
-            _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+        def _openai(self, req, fit=None):
+            if fit is not None:
+                fit.settings.check(svc)
+                req = {**req, "_inference_thread": self.inference_thread, "_api": "openai"}
+                ids, thinking, tools, max_new = fit.ids, fit.thinking, fit.tools, fit.output_tokens
+                use_mcp = False
+            else:
+                req = svc.with_shared(req, "openai")
+                req["_inference_thread"] = self.inference_thread
+                req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
+                svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
+                messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False))
+                max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
+                use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
+                own = {t.get("name") for t in tools or []}
+                if use_mcp:
+                    if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
+                        return
+                    svc.mcp.wait(10)                                  # servers still starting (only right after start)
+                    extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
+                    use_mcp = bool(extra)
+                    tools = (tools or []) + extra or None
+                turn_mark("prepare_start")
+                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
+                turn_mark("prepared")
+                if kw.get("_prefill"):                             # a required tool call starts the answer
+                    req = {**req, "_prefill": kw["_prefill"]}
+                req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
+                req = {**req, "_think_resume": kw.get("_think_resume")}
+                req = {**req, "_think_max": kw.get("_think_max")}          # (GLM-5.3: Max's long budget, Service.asked_max)
+                _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
             if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
                 watch_client(self, cancel)
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
+            if fit is not None:
+                run = svc.run(ids, thinking, tools, max_new, req, cancel, fit=fit)
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
             if not req.get("stream"):
                 return self._json(200, openai_collect(with_partial(chunks, openai_texts),
@@ -7449,6 +7545,9 @@ def make_handler(svc: Service):
                 chunks.close()
             except EngineDied as e:                          # mid-stream: say so, then end the stream properly
                 err = {"error": {"type": "server_error", "message": died_text(e)}}
+                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+            except request_fit.FitError as e:
+                err = {"error": {"type": "invalid_request_error", "code": e.code, "message": str(e)}}
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started: the
                 err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
