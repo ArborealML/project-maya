@@ -15,6 +15,7 @@ emoji (4-byte), combining marks, whitespace runs, and C0 control bytes.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import pathlib
@@ -131,13 +132,17 @@ class _IsolatedSplits:
     def __init__(self, patterns):
         self.stages = [regex.compile(p) for p in patterns]
 
-    def findall(self, text: str) -> list[str]:
+    def findall(self, text: str, charge=None) -> list[str]:
         pieces = [text]
         for pat in self.stages:
             out = []
             for piece in pieces:
+                if charge is not None:
+                    charge(len(piece) + 1)
                 pos = 0
                 for m in pat.finditer(piece):
+                    if charge is not None:
+                        charge()
                     if m.start() > pos:
                         out.append(piece[pos:m.start()])
                     if m.end() > m.start():
@@ -279,7 +284,12 @@ class Tokenizer:
         segmentation and a plausible token count.
         """
         parts = list(word)
+        checkpoint = getattr(self, "_encode_checkpoint", None)
         while len(parts) > 1:
+            if checkpoint is not None:
+                # The scan is linear in the remaining symbols on every merge,
+                # even if the original input is one pre-tokenizer piece.
+                checkpoint(len(parts))
             best, best_rank = None, None
             for i in range(len(parts) - 1):
                 r = self.ranks.get((parts[i], parts[i + 1]))
@@ -289,6 +299,14 @@ class Tokenizer:
                 break
             parts[best:best + 2] = [parts[best] + parts[best + 1]]
         return parts
+
+    def with_private_caches(self, checkpoint):
+        """Share vocabulary and merge tables while keeping encoding memos local to this view."""
+        view = copy.copy(self)
+        view._encode_checkpoint = checkpoint
+        for attr in ("_piece_memo", "_seg_cache", "_seg_lock", "_seg_tokens", "_bytes_cache"):
+            view.__dict__.pop(attr, None)
+        return view
 
     def _encode_plain(self, text: str) -> list[int]:
         # a piece always encodes to the same ids, so they are remembered (a prompt repeats most of its words, and an
@@ -300,7 +318,16 @@ class Tokenizer:
         if self.__dict__.get("_nfc"):
             import unicodedata
             text = unicodedata.normalize("NFC", text)
-        for piece in self._re.findall(text):
+        checkpoint = getattr(self, "_encode_checkpoint", None)
+        if checkpoint is None:
+            pieces = self._re.findall(text)
+        elif isinstance(self._re, _IsolatedSplits):
+            pieces = self._re.findall(text, checkpoint)
+        else:
+            pieces = (match.group() for match in self._re.finditer(text))
+        for piece in pieces:
+            if checkpoint is not None:
+                checkpoint(len(piece) + 1)
             hit = memo.get(piece)
             if hit is not None:
                 out.extend(hit)
@@ -330,6 +357,9 @@ class Tokenizer:
         """_encode_plain, remembering long segments (the text between two special tokens: a message, a tool result):
         BPE never merges across a special token, so a re-sent conversation's earlier messages encode to the same ids
         and come from here (LRU, up to ~1M tokens)."""
+        checkpoint = getattr(self, "_encode_checkpoint", None)
+        if checkpoint is not None:
+            checkpoint(len(text))
         if len(text) < 2048:
             return self._encode_plain(text)
         cache = self.__dict__.get("_seg_cache")

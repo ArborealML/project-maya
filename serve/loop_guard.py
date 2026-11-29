@@ -345,20 +345,22 @@ def go_on(m: dict) -> bool:
     return bool(GO_ON.fullmatch(_text(m.get("content"))))
 
 
-def _gist(result: str) -> str:
+def _gist(result: str, *, cache: bool = True) -> str:
     """A result without its numbers, white space and anything outside printable ASCII: "bytes received: 12 ..."
     and "bytes received: 15 ..." the same."""
-    if os.environ.get("MAYA_PROMPT_MEMO", "1") != "0":   # (a re-sent history's results: by text, the same)
+    if cache and os.environ.get("MAYA_PROMPT_MEMO", "1") != "0":  # a re-sent history's results are the same
         return _gist_memo(result)
+    return _uncached_gist(result)
+
+
+def _uncached_gist(result: str) -> str:
     return re.sub(r"\d+|[^\x21-\x7e]+", "", result)
 
 
-@functools.lru_cache(maxsize=8192)
-def _gist_memo(result: str) -> str:
-    return re.sub(r"\d+|[^\x21-\x7e]+", "", result)
+_gist_memo = functools.lru_cache(maxsize=8192)(_uncached_gist)
 
 
-def _tool_calls(messages: list[dict]) -> list[tuple]:
+def _tool_calls(messages: list[dict], *, cache_gists: bool) -> list[tuple]:
     """(name, arguments, result, gist) of each tool call since the user's last message (one that says more than
     "continue"), in order."""
     calls, pending = [], []
@@ -372,7 +374,7 @@ def _tool_calls(messages: list[dict]) -> list[tuple]:
         elif role == "tool" and pending:        # results answer the calls in their order
             name, args = pending.pop(0)
             result = _same(m.get("content"))
-            calls.append((name, args, result, _gist(result)))
+            calls.append((name, args, result, _gist(result, cache=cache_gists)))
     return calls
 
 
@@ -392,25 +394,25 @@ def _times(window: list[tuple], c: tuple) -> int:
     return max(exact, run)
 
 
-def tool_repeat(messages: list[dict]) -> ToolRepeat | None:
+def tool_repeat(messages: list[dict], *, cache_gists: bool = True) -> ToolRepeat | None:
     """The template messages (frontend.openai_to_messages / anthropic_to_messages) of a request that ends with tool
     results: is the last call one the model made TOOL_REPS times among its last TOOL_WINDOW since the user's last
     message, with the same arguments, and got the same result each time (_times)?  A command run again after an edit
     gives another result, a poll that finally changes another one too: neither counts."""
     if not messages or messages[-1].get("role") != "tool":
         return None
-    calls = _tool_calls(messages)
+    calls = _tool_calls(messages, cache_gists=cache_gists)
     if not calls:
         return None
     times = _times(calls[-TOOL_WINDOW:], calls[-1])
     return ToolRepeat(str(calls[-1][0]), times) if times >= TOOL_REPS else None
 
 
-def tool_blocked(messages: list[dict]) -> dict[tuple[str, str], ToolRepeat]:
+def tool_blocked(messages: list[dict], *, cache_gists: bool = True) -> dict[tuple[str, str], ToolRepeat]:
     """The calls this request's answer may not make again, by (name, args_key(arguments)): each made TOOL_BLOCK times
     among the last TOOL_WINDOW since the user's last message with the same arguments and result (_times) - the notes
     after TOOL_REPS of them did not stop it.  The model may still run anything else, these too with other arguments."""
-    window = _tool_calls(messages)[-TOOL_WINDOW:]
+    window = _tool_calls(messages, cache_gists=cache_gists)[-TOOL_WINDOW:]
     out = {}
     for c in window:
         t = _times(window, c)
@@ -536,7 +538,7 @@ def _round_keys(messages: list[dict], i: int) -> tuple[list[tuple], int]:
     return keys, j
 
 
-def echoes(messages: list[dict]) -> bool:
+def echoes(messages: list[dict], *, cache_gists: bool = True) -> bool:
     """Does the conversation carry a loop across turns: one paragraph in ECHO_TURNS of the model's messages, or one
     call made ECHO_TURNS times with the same arguments and result (or in a row, but for numbers and garbled bytes)?  (It only grows as the conversation does: once
     true it stays true, so the prompt collapse() makes stays the same prefix from one request to the next.)"""
@@ -549,7 +551,7 @@ def echoes(messages: list[dict]) -> bool:
         keys = _round_keys(messages, i)[0]
         calls.update(keys)
         if keys:                                # (in a row, but for numbers and garbled bytes: as _times)
-            gists = [k[:2] + (_gist(k[2]),) for k in keys]
+            gists = [k[:2] + (_gist(k[2], cache=cache_gists),) for k in keys]
             run = run + 1 if gists == prev and not any("sleep" in k[1] for k in keys) else 1
             prev, longest = gists, max(longest, run)
     return any(n >= ECHO_TURNS for n in para.values()) or any(n >= ECHO_TURNS for n in calls.values()) or \
@@ -579,7 +581,14 @@ def conv_chars(messages: list[dict]) -> int:
     return n
 
 
-def collapse(messages: list[dict]) -> Collapse | None:
+def collapse_limit() -> int:
+    try:
+        return int(os.environ.get("MAYA_LOOP_GUARD_COLLAPSE_MAX") or COLLAPSE_MAX_CHARS)
+    except ValueError:
+        return COLLAPSE_MAX_CHARS
+
+
+def collapse(messages: list[dict], *, limit: int | None = None, cache_gists: bool = True) -> Collapse | None:
     """The prompt of a conversation that carries a loop (echoes()) without what the model already wrote: a paragraph
     of its reasoning or text that it wrote before (an earlier message, or earlier in the same one) is left out, and
     a round whose calls and results all repeat earlier ones (or the round just before, but for numbers and garbled
@@ -588,12 +597,10 @@ def collapse(messages: list[dict]) -> Collapse | None:
     "Hmm - hold on: I realize something important." 543 times in an 88K prompt, 89% of its own text repeats).  Each
     message depends only on the ones before it, so the next request's prompt starts the same.  None: no loop,
     nothing to leave out, or a conversation above COLLAPSE_MAX_CHARS (whose prompt must not change, #702)."""
-    if not echoes(messages):
+    if not echoes(messages, cache_gists=cache_gists):
         return None
-    try:
-        limit = int(os.environ.get("MAYA_LOOP_GUARD_COLLAPSE_MAX") or COLLAPSE_MAX_CHARS)
-    except ValueError:          # (a setting that is not a number: the default, not a failed request)
-        limit = COLLAPSE_MAX_CHARS
+    if limit is None:
+        limit = collapse_limit()
     if limit and conv_chars(messages) > limit:
         return None          # a long conversation keeps its prompt whole: the engine's cache stays valid (#702)
     out, seen, made, paras, rounds, i, last = [], set(), set(), 0, 0, 0, None
@@ -617,7 +624,7 @@ def collapse(messages: list[dict]) -> Collapse | None:
                 kept.append(p + sep)
             m[f] = "".join(kept).strip()
         keys, j = _round_keys(messages, i)
-        gists = [k[:2] + (_gist(k[2]),) for k in keys]
+        gists = [k[:2] + (_gist(k[2], cache=cache_gists),) for k in keys]
         again = all(k in made for k in keys) or gists == last and "sleep" not in str(keys)
         if keys and len(keys) == len(m.get("tool_calls") or []) and again:
             # a round that repeats: the call and its result go, and the thinking around them (the loop's own
