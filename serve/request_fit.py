@@ -36,6 +36,10 @@ REQUEST_FIELDS = frozenset("""
 MESSAGE_FIELDS = frozenset("role content name reasoning reasoning_content tool_calls tool_call_id".split())
 
 
+def answer_reserve_enabled():
+    return (os.environ.get("MAYA_GLM_ANSWER_RESERVE") or "").strip().lower() in ("1", "true", "on", "yes")
+
+
 class FitError(ValueError):
     def __init__(self, code, message, status=400):
         super().__init__(message)
@@ -248,6 +252,7 @@ class FitSettings:
     keep_thinking: bool
     think_budget: int
     think_reserve: int
+    answer_reserve: bool
     think_end: int | None
     stop: tuple
     eos: tuple
@@ -268,7 +273,8 @@ class FitSettings:
         worker = engine.fit_worker() if hasattr(engine, "fit_worker") else None
         return cls(engine, worker, svc.template, svc.tok, svc.model, window, copy.deepcopy(svc.shared),
                    copy.deepcopy(svc.sampling_defaults), svc.default_effort, bool(svc.loop_guard),
-                   loop_guard.collapse_limit(), deepseek_keep_thinking(), svc.think_budget, reserve, svc.think_end_id,
+                   loop_guard.collapse_limit(), deepseek_keep_thinking(), svc.think_budget, reserve,
+                   answer_reserve_enabled(), svc.think_end_id,
                    tuple(sorted(svc.stop_ids)), tuple(sorted(svc.eos_ids)),
                    hashlib.sha256(svc.template.source.encode()).hexdigest())
 
@@ -280,7 +286,8 @@ class FitSettings:
 
     def digest_fields(self):
         return (self.model, self.window, self.shared, self.sampling, self.default_effort, self.loop_guard,
-                self.collapse_limit, self.keep_thinking, self.think_budget, self.think_reserve, self.think_end, self.stop, self.eos,
+                self.collapse_limit, self.keep_thinking, self.think_budget, self.think_reserve, self.answer_reserve,
+                self.think_end, self.stop, self.eos,
                 id(self.engine), self.worker.incarnation if self.worker is not None else None, id(self.template), id(self.tokenizer),
                 self.template_digest)
 
